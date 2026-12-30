@@ -1,0 +1,20 @@
+name: Build IPA
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile
+        run: |
+          mkdir -p Payload/PIXI.app
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -swift-version 5 -parse-as-library -O PIXI.swift -o Payload/PIXI.app/PIXI
+          cp Info.plist Payload/PIXI.app/
+          zip -r PIXI.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PIXI-ipa
+          path: PIXI.ipa
+          
