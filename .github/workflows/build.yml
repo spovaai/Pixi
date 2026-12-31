@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Compile
@@ -12,9 +12,10 @@ jobs:
           mkdir -p Payload/PIXI.app
           xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -swift-version 5 -parse-as-library -O PIXI.swift -o Payload/PIXI.app/PIXI
           cp Info.plist Payload/PIXI.app/
+          sips -z 120 120 icon.png --out "Payload/PIXI.app/AppIcon60x60@2x.png"
+          sips -z 180 180 icon.png --out "Payload/PIXI.app/AppIcon60x60@3x.png"
           zip -r PIXI.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
           name: PIXI-ipa
           path: PIXI.ipa
-          
