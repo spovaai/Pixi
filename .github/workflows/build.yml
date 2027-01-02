@@ -9,11 +9,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Compile
         run: |
+          test -f icon.png || { echo "error: icon.png tidak ada di repo"; exit 1; }
           mkdir -p Payload/PIXI.app
           xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -swift-version 5 -parse-as-library -O PIXI.swift -o Payload/PIXI.app/PIXI
           cp Info.plist Payload/PIXI.app/
           sips -z 120 120 icon.png --out "Payload/PIXI.app/AppIcon60x60@2x.png"
           sips -z 180 180 icon.png --out "Payload/PIXI.app/AppIcon60x60@3x.png"
+          ls -l Payload/PIXI.app
+          grep -q AppIcon Payload/PIXI.app/Info.plist || { echo "error: Info.plist lama, belum ada ikon"; exit 1; }
           zip -r PIXI.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
