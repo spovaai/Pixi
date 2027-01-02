@@ -5,10 +5,11 @@ import PhotosUI
 import MetalKit
 import ImageIO
 import UniformTypeIdentifiers
+import Vision
 
 @main
 struct PixiApp: App {
-    var body: some Scene { WindowGroup { RootView().preferredColorScheme(.dark) } }
+    var body: some Scene { WindowGroup { AppRoot().preferredColorScheme(.dark) } }
 }
 
 let gpu = CIContext()
@@ -38,16 +39,18 @@ struct Clip: Identifiable, Codable, Equatable {
     var thumb: UIImage? = nil
     var transition = 0
     var transitionTime = 0.6
+    var geometry: ClipGeometry? = nil
+    var speedCurve: [Double]? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, url, isVideo, motion, motionLength, assetID, duration, start, end, speed, zoom, dx, dy, size, transition, transitionTime
+        case id, url, isVideo, motion, motionLength, assetID, duration, start, end, speed, zoom, dx, dy, size, transition, transitionTime, geometry, speedCurve
     }
 
-    var length: Double { max(0.1, (end - start) / (isVideo ? speed : 1)) }
+    var length: Double { max(0.1, usesCurve ? curveLength : (end - start) / (isVideo ? speed : 1)) }
     // Foto Live tetap live selama tidak dipanjangkan melebihi video geraknya
     var isLive: Bool { motion != nil && end <= motionLength + 0.05 }
     var mediaURL: URL? { isVideo ? url : (isLive ? motion : nil) }
-    func sourceTime(_ local: Double) -> Double { start + local * (isVideo ? speed : 1) }
+    func sourceTime(_ local: Double) -> Double { usesCurve ? curveSource(local) : start + local * (isVideo ? speed : 1) }
 }
 
 struct MusicSeg: Identifiable, Codable, Equatable {
@@ -83,7 +86,7 @@ struct Adjust: Codable, Equatable {
 
 struct Stroke: Codable, Equatable { var points: [CGPoint]; var width: Double }
 
-enum MaskKind: String, Codable, CaseIterable { case radial = "Radial", linear = "Linear", brush = "Kuas", color = "Warna", luma = "Terang" }
+enum MaskKind: String, Codable, CaseIterable { case radial = "Radial", linear = "Linear", brush = "Kuas", color = "Warna", luma = "Terang", person = "Orang", sky = "Langit" }
 
 struct Mask: Identifiable, Codable, Equatable {
     var keys: [Key] = []
@@ -104,6 +107,8 @@ struct Mask: Identifiable, Codable, Equatable {
 }
 
 struct Ray: Identifiable, Codable, Equatable {
+    var lockFile: String? = nil   // nama file video tempat sinar dikunci
+    var lockTime: Double? = nil
     var keys: [Key] = []
     var shift = CGPoint.zero
     var id = UUID()
@@ -128,6 +133,9 @@ struct FX: Codable, Equatable {
     var rays: [Ray] = []
     var bloom = 0.0, halation = 0.0, haze = 0.0, leak = 0.0, vignette = 0.0, grain = 0.0
     var shutter = 0.0, trail = 0.0, stutter = 0.0
+    var grade: Grade? = nil
+    var lamps: [Lamp]? = nil
+    var ambient: Double? = nil
 }
 
 let ratios: [(String, CGFloat)] = [("Asli", 0), ("9:16", 9.0 / 16), ("16:9", 16.0 / 9), ("1:1", 1),
@@ -395,11 +403,18 @@ struct Prepared {
     var maskAdjust: [UUID: Cube] = [:]
     var rayArea: [UUID: CIImage] = [:]
     var rayCone: [UUID: CIImage] = [:]
+    var grade: Cube?
+    var gradeSubject: Cube?
+    var auto: [String: CIImage] = [:]
 
     init() {}
     init(_ fx: FX, lut: Cube?, aspect: CGFloat) {
         self.lut = lut
         adjust = adjustCube(fx.adjust)
+        if let g = fx.grade {
+            grade = gradeCube(g, subject: false)
+            if g.separate { gradeSubject = gradeCube(g, subject: true) }
+        }
         for m in fx.masks {
             if m.kind == .brush { maskShape[m.id] = strokeMask(m.strokes, aspect: aspect) }
             maskRange[m.id] = maskCube(m)
@@ -429,6 +444,10 @@ func maskImage(_ m: Mask, _ img: CIImage, _ p: Prepared) -> CIImage? {
         out = p.maskShape[m.id].map { stretch($0, to: rect) }
     case .color, .luma:
         out = p.maskRange[m.id].map { applyCube($0, img) }
+    case .person:
+        out = p.auto["orang"].map { stretch($0, to: rect) }
+    case .sky:
+        out = p.auto["langit"].map { stretch($0, to: rect) }
     }
     guard var result = out else { return nil }
     if m.kind == .radial || m.kind == .linear || m.kind == .brush { result = shifted(result, m.shift, rect) }
@@ -442,7 +461,7 @@ func rayLayer(_ img: CIImage, _ ray: Ray, _ p: Prepared) -> CIImage {
     let small = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
     let rect = small.extent
     let c = CGPoint(x: rect.width * (CGFloat(ray.x) + ray.shift.x), y: rect.height * (1 - CGFloat(ray.y) - ray.shift.y))
-    let reach = max(rect.width, rect.height) * CGFloat(0.5 + ray.length / 100 * 0.6)
+    let reach = max(rect.width, rect.height) * CGFloat(0.4 + ray.length / 100 * 0.5)
     let falloff = radial(c, 0, reach, .white, .black, rect)
     var emit = highlights(small, CGFloat(ray.threshold / 100))
         .applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: falloff])
@@ -465,7 +484,7 @@ func rayLayer(_ img: CIImage, _ ray: Ray, _ p: Prepared) -> CIImage {
     }
     let gain = CGFloat(ray.strength / 100 * 3.5)
     let w = CGFloat(ray.warmth / 100)
-    var out = colorMatrix(emit, scale: (gain, gain * (1 - 0.22 * w), gain * (1 - 0.6 * w)))
+    var out = colorMatrix(emit, scale: (gain, gain * (1 - 0.2333 * w), gain * (1 - 0.7333 * w)))
         .applyingFilter("CIColorClamp")
     if let cone = p.rayCone[ray.id] {
         out = out.applyingFilter("CIMultiplyCompositing",
@@ -479,6 +498,15 @@ func applyFX(_ input: CIImage, _ settings: FX, _ p: Prepared, time: Double) -> C
     var img = input
     let rect = input.extent
     let w = rect.width
+    if let g = p.grade {
+        var graded = applyCube(g, img)
+        if let sg = p.gradeSubject, let person = p.auto["orang"] {
+            graded = applyCube(sg, img).applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputBackgroundImageKey: graded, kCIInputMaskImageKey: stretch(person, to: rect)
+            ]).cropped(to: rect)
+        }
+        img = graded
+    }
     if let lut = p.lut { img = mix(img, applyCube(lut, img), fx.lutAmount / 100) }
     if let a = p.adjust { img = applyCube(a, img) }
     for m in fx.masks {
@@ -497,6 +525,7 @@ func applyFX(_ input: CIImage, _ settings: FX, _ p: Prepared, time: Double) -> C
         let a = CGFloat(fx.halation / 100)
         img = screen(colorMatrix(glow, scale: (a, a * 0.25, a * 0.1)), over: img)
     }
+    img = applyLamps(img, fx.lamps ?? [], ambient: fx.ambient ?? 100, person: p.auto["orang"])
     let base = img
     for ray in fx.rays { img = screen(rayLayer(base, ray, p), over: img) }
     if fx.haze > 0 {
@@ -663,8 +692,13 @@ struct Picked {
 final class Editor: NSObject, ObservableObject {
     @Published var clips: [Clip] = [] { didSet { dirty = true } }
     @Published var music: [MusicSeg] = []
+    @Published var layers: [PixLayer] = [] { didSet { dirty = true } }
+    @Published var stage = ""
+    let segmenter = Segmenter()
+    let layerRenderer = LayerRenderer()
     @Published var fx = FX() {
         didSet {
+            autoHideMask(oldValue)
             if fx.lut != oldValue.lut { loadCube() }
             needsPrepare = true
             dirty = true
@@ -674,6 +708,7 @@ final class Editor: NSObject, ObservableObject {
     @Published var videoVolume: Double = 1
     @Published var texts: [TextItem] = [] { didSet { dirty = true } }
     @Published var selText: UUID?
+    @Published var tracks: [String: [Key]] = [:] { didSet { dirty = true } }
     @Published var presets: [String] = []
     @Published var showOriginal = false { didSet { dirty = true } }
     @Published var undoStack: [Project] = []
@@ -690,6 +725,8 @@ final class Editor: NSObject, ObservableObject {
     @Published var selected: UUID?
     @Published var selRay: UUID?
     @Published var selMask: UUID?
+    @Published var selLamp: UUID?
+    var projectID: String?
     @Published var painting = false
     @Published var brush = 0.08
     @Published var showMask = false { didSet { dirty = true } }
@@ -705,11 +742,12 @@ final class Editor: NSObject, ObservableObject {
     private var musicLoaded: UUID?
     private var output: AVPlayerItemVideoOutput?
     private var loadedKey: String?
-    private var frame: CIImage?
+    var frame: CIImage? { didSet { frameID += 1 } }
+    var frameID = 0
     private var base: CIImage?      // frame sebelum efek, untuk ambil warna
     private var prepared = Prepared()
-    private var needsPrepare = true
-    private var dirty = true
+    var needsPrepare = true
+    var dirty = true
     private var link: CADisplayLink?
     private var last: CFTimeInterval = 0
     private let shutter = Shutter()
@@ -720,7 +758,6 @@ final class Editor: NSObject, ObservableObject {
         try? AVAudioSession.sharedInstance().setCategory(.playback)
         refreshLUTs()
         refreshPresets()
-        restore()
         link = CADisplayLink(target: self, selector: #selector(tick))
         link?.add(to: .main, forMode: .common)
         PHPhotoLibrary.requestAuthorization(for: .readWrite) { _ in }
@@ -736,9 +773,17 @@ final class Editor: NSObject, ObservableObject {
 
     var total: Double { clips.reduce(0) { $0 + $1.length } }
 
+    // merah hanya saat mengatur area, hilang saat mengatur warnanya
+    func autoHideMask(_ old: FX) {
+        guard let id = selMask, let a = old.masks.first(where: { $0.id == id }),
+              let b = fx.masks.first(where: { $0.id == id }) else { return }
+        if a.adjust != b.adjust { showMask = false }
+        else if a != b { showMask = true }
+    }
+
     var canvas: CGSize {
         guard let c = clips.first, c.size.width > 0 else { return CGSize(width: 1080, height: 1920) }
-        return canvasSize(c.size, ratio)
+        return canvasSize(geoSize(c), ratio)
     }
 
     func say(_ text: String) {
@@ -893,7 +938,7 @@ final class Editor: NSObject, ObservableObject {
             player.volume = Float(videoVolume)
             if playing {
                 player.play()
-                player.rate = Float(clip.isVideo ? clip.speed : 1)
+                player.rate = Float(clip.speedNow(local))
             }
         }
         dirty = true
@@ -947,7 +992,11 @@ final class Editor: NSObject, ObservableObject {
             let (i, local) = pos
             let c = clips[i]
             var now = local + dt
-            if output != nil { now = (player.currentTime().seconds - c.start) / (c.isVideo ? c.speed : 1) }
+            if output != nil { now = c.localTime(player.currentTime().seconds) }
+            if output != nil && c.usesCurve {
+                let rate = Float(c.speedNow(local))
+                if abs(player.rate - rate) > 0.03 { player.rate = rate }
+            }
             if now.isNaN { now = local }
             if now >= c.length - 0.04 {
                 if i + 1 >= clips.count { playhead = total; pause() } else { seek(offset(of: i + 1) + 0.001) }
@@ -967,7 +1016,7 @@ final class Editor: NSObject, ObservableObject {
                 dirty = true
             }
         }
-        guard let f = frame, let i = currentClip, dirty || (playing && (fx.grain > 0 || fx.particle > 0 || clips[i].transition > 0)) else { return }
+        guard let f = frame, let i = currentClip, dirty || playing else { return }
         dirty = false
         let c = canvas
         if needsPrepare {
@@ -977,18 +1026,24 @@ final class Editor: NSObject, ObservableObject {
         let s = min(1, 720 / min(c.width, c.height))
         let size = CGSize(width: floor(c.width * s), height: floor(c.height * s))
         let clip = clips[i]
-        var img = compose(f, size, zoom: clip.zoom, dx: clip.dx, dy: clip.dy)
+        var img = compose(applyGeometry(f, clip.geometry), size, zoom: clip.zoom, dx: clip.dx, dy: clip.dy)
         base = img
         if playing { img = shutter.apply(img, fx, time: playhead, dt: dt) }
         if lastClip != clip.id { previousImage = lastImage; lastClip = clip.id }
-        var out = showOriginal ? img : applyFX(img, fx, prepared, time: playhead)
+        let placed = fx.locked(clip, clip.sourceTime(playhead - offset(of: i)), size, tracks)
+        let place = "\(clip.zoom)|\(clip.dx)|\(clip.dy)|\(size.width)x\(size.height)"
+        let shape = String(describing: clip.geometry)
+        let key = "\(clip.id)|\(frameID)|" + place + shape
+        let ready = autoMasks(prepared, fx, img, segmenter, key: key, accurate: false)
+        var out = showOriginal ? img : applyFX(img, placed, ready, time: playhead)
         lastImage = out
         if playing && !showOriginal {
             out = transitionFX(out, clip: clip, next: clips.indices.contains(i + 1) ? clips[i + 1] : nil,
                                local: playhead - offset(of: i), previous: previousImage)
         }
+        if !showOriginal { out = layerRenderer.draw(layers, on: out, time: playhead) }
         out = textCache.draw(texts, on: out, time: playhead)
-        if showMask, let m = fx.at(playhead).masks.first(where: { $0.id == selMask }), let mask = maskImage(m, out, prepared) {
+        if showMask, let m = fx.at(playhead).masks.first(where: { $0.id == selMask }), let mask = maskImage(m, out, ready) {
             let red = CIImage(color: CIColor(red: 1, green: 0, blue: 0.3)).cropped(to: out.extent)
             let tinted = mix(out, red, 0.65)
             out = tinted.applyingFilter("CIBlendWithMask", parameters: [
@@ -1004,6 +1059,7 @@ final class Editor: NSObject, ObservableObject {
     func pickColor(_ p: CGPoint) {
         guard let img = base, let i = fx.masks.firstIndex(where: { $0.id == selMask }) else { return }
         var source = img
+        if let g = prepared.grade { source = applyCube(g, source) }
         if let lut = prepared.lut { source = mix(source, applyCube(lut, source), fx.lutAmount / 100) }
         if let a = prepared.adjust { source = applyCube(a, source) }
         let x = min(max(p.x * source.extent.width, 0), source.extent.width - 1)
@@ -1025,6 +1081,20 @@ final class Editor: NSObject, ObservableObject {
 
     func split() {
         pause()
+        if let n = selectedLayer {
+            let l = layers[n]
+            let cut = playhead - l.at
+            guard cut > 0.2, cut < l.length - 0.2 else { say("Taruh garis waktu di tengah layer"); return }
+            var a = l, b = l
+            a.length = cut
+            b.id = UUID()
+            b.at = playhead
+            b.length = l.length - cut
+            if l.isVideo { b.start = l.start + cut }
+            layers.replaceSubrange(n...n, with: [a, b])
+            selected = b.id
+            return
+        }
         if let m = selectedMusic {
             let s = music[m]
             let cut = playhead - s.at
@@ -1044,8 +1114,14 @@ final class Editor: NSObject, ObservableObject {
         let (i, local) = pos
         var a = clips[i], b = clips[i]
         b.id = UUID()
-        a.end = a.sourceTime(local)
-        b.start = a.end
+        let cutAt = a.sourceTime(local)
+        if a.usesCurve {
+            let frac = (cutAt - a.start) / max(a.end - a.start, 0.001)
+            a.speedCurve = clips[i].curvePart(0, frac)
+            b.speedCurve = clips[i].curvePart(frac, 1)
+        }
+        a.end = cutAt
+        b.start = cutAt
         // foto diam yang dipotong tetap foto diam
         if !a.isVideo && !clips[i].isLive { a.motion = nil; b.motion = nil }
         clips.replaceSubrange(i...i, with: [a, b])
@@ -1055,6 +1131,7 @@ final class Editor: NSObject, ObservableObject {
 
     func delete() {
         pause()
+        if let n = selectedLayer { layers.remove(at: n); selected = nil; return }
         if let m = selectedMusic { music.remove(at: m); selected = nil; return }
         guard let i = selectedIndex else { return }
         clips.remove(at: i)
@@ -1073,8 +1150,9 @@ final class Editor: NSObject, ObservableObject {
         guard let i = clips.firstIndex(where: { $0.id == original.id }) else { return }
         var c = original
         if c.isVideo {
-            let delta = d * c.speed
-            let minimum = 0.1 * c.speed
+            let pace = original.usesCurve ? (original.end - original.start) / original.length : original.speed
+            let delta = d * pace
+            let minimum = 0.1 * pace
             if left { c.start = min(max(0, original.start + delta), original.end - minimum) }
             else { c.end = max(min(c.duration, original.end + delta), original.start + minimum) }
         } else if left {
@@ -1196,6 +1274,8 @@ struct Job {
     var videoVolume: Double
     var texts: [TextItem] = []
     var timeOffset = 0.0
+    var tracks: [String: [Key]] = [:]
+    var layers: [PixLayer] = []
 }
 
 func audioMix(_ job: Job, limit: Double) -> (AVMutableComposition, AVMutableAudioMix)? {
@@ -1213,12 +1293,19 @@ func audioMix(_ job: Job, limit: Double) -> (AVMutableComposition, AVMutableAudi
         if offset < limit, let url = c.mediaURL, let src = AVURLAsset(url: url).tracks(withMediaType: .audio).first {
             if clipTrack == nil { clipTrack = newTrack() }
             let len = min(c.length, limit - offset)
-            let sourceLength = len * (c.isVideo ? c.speed : 1)
-            try? clipTrack?.insertTimeRange(CMTimeRange(start: time(c.start), duration: time(sourceLength)),
-                                            of: src, at: time(offset))
-            if c.isVideo && c.speed != 1 {
-                clipTrack?.scaleTimeRange(CMTimeRange(start: time(offset), duration: time(sourceLength)),
-                                          toDuration: time(len))
+            let pieces = c.usesCurve ? 24 : 1
+            for k in 0..<pieces {
+                let from = len * Double(k) / Double(pieces)
+                let to = len * Double(k + 1) / Double(pieces)
+                let first = c.sourceTime(from)
+                let sourceLength = c.isVideo ? c.sourceTime(to) - first : to - from
+                let begin = c.isVideo ? first : c.start + from
+                try? clipTrack?.insertTimeRange(CMTimeRange(start: time(begin), duration: time(sourceLength)),
+                                                of: src, at: time(offset + from))
+                if c.isVideo && abs(sourceLength - (to - from)) > 0.001 {
+                    clipTrack?.scaleTimeRange(CMTimeRange(start: time(offset + from), duration: time(sourceLength)),
+                                              toDuration: time(to - from))
+                }
             }
         }
         offset += c.length
@@ -1352,6 +1439,8 @@ func writeVideo(_ job: Job, size: CGSize, fps: Int, bitrate: Double, limit: Doub
 
     let shutter = Shutter()
     let textCache = TextCache()
+    let segmenter = Segmenter()
+    let layerRenderer = LayerRenderer()
     var previousImage: CIImage?
     var lastImage: CIImage?
     let prepared = Prepared(job.fx, lut: job.cube, aspect: size.width / size.height)
@@ -1376,14 +1465,16 @@ func writeVideo(_ job: Job, size: CGSize, fps: Int, bitrate: Double, limit: Doub
                     catch { failure = error; finished = true; return }
                     var buffer: CVPixelBuffer?
                     if let pool = adaptor.pixelBufferPool { CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) }
-                    let blend = clip.isVideo && clip.speed < 1
+                    let blend = clip.isVideo && clip.speedNow(t - clipOffset) < 1
                     guard let buf = buffer,
                           let raw = source?.frame(at: clip.sourceTime(t - clipOffset), blend: blend) else {
                         failure = PixiError("Gagal merender frame"); finished = true; return
                     }
-                    var img = compose(raw, size, zoom: clip.zoom, dx: clip.dx, dy: clip.dy)
+                    var img = compose(applyGeometry(raw, clip.geometry), size, zoom: clip.zoom, dx: clip.dx, dy: clip.dy)
                     img = shutter.apply(img, job.fx, time: t, dt: 1 / Double(fps))
-                    img = applyFX(img, job.fx, prepared, time: t + job.timeOffset)
+                    let placed = job.fx.locked(clip, clip.sourceTime(t - clipOffset), size, job.tracks)
+                    let ready = autoMasks(prepared, job.fx, img, segmenter, key: "\(index)", accurate: true)
+                    img = applyFX(img, placed, ready, time: t + job.timeOffset)
                     if job.clips.contains(where: { $0.transition == 2 }),
                        t + 2 / Double(fps) >= clipOffset + clip.length {
                         // simpan frame terakhir klip untuk dissolve berikutnya
@@ -1391,6 +1482,7 @@ func writeVideo(_ job: Job, size: CGSize, fps: Int, bitrate: Double, limit: Doub
                     }
                     let next = job.clips.indices.contains(clipIndex + 1) ? job.clips[clipIndex + 1] : nil
                     img = transitionFX(img, clip: clip, next: next, local: t - clipOffset, previous: previousImage)
+                    img = layerRenderer.draw(job.layers, on: img, time: t + job.timeOffset)
                     img = textCache.draw(job.texts, on: img, time: t + job.timeOffset)
                     gpu.render(img, to: buf, bounds: CGRect(origin: .zero, size: size),
                                colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
@@ -1488,7 +1580,7 @@ extension Editor {
         pause()
         guard let first = clips.first, progress == nil else { return }
         commit()
-        let job = Job(clips: clips, music: music, fx: fx, cube: cube, videoVolume: videoVolume, texts: texts)
+        let job = Job(clips: clips, music: music, fx: fx, cube: cube, videoVolume: videoVolume, texts: texts, tracks: tracks, layers: layers)
         let now = playhead
         let clipStart = offset(of: currentClip ?? 0)
         let size = exportSize(canvas, options.resolution)
@@ -1511,19 +1603,23 @@ extension Editor {
                     if clip.isVideo {
                         let source = try FrameSource(clip)
                         guard let raw = source.frame(at: clip.sourceTime(local), blend: false) else { throw PixiError("Frame kosong") }
-                        img = compose(raw, size, zoom: clip.zoom, dx: clip.dx, dy: clip.dy)
+                        img = compose(applyGeometry(raw, clip.geometry), size, zoom: clip.zoom, dx: clip.dx, dy: clip.dy)
                     } else {
                         guard let full = loadImage(clip.url) else { throw PixiError("Foto tidak bisa dibuka") }
-                        var target = canvasSize(full.extent.size, ratio) // foto selalu resolusi penuh
+                        let shaped = applyGeometry(full, clip.geometry)
+                        var target = canvasSize(shaped.extent.size, ratio) // foto selalu resolusi penuh
                         if options.resolution > 0 { target = exportSize(target, options.resolution) }
-                        img = compose(full, target, zoom: clip.zoom, dx: clip.dx, dy: clip.dy)
+                        img = compose(shaped, target, zoom: clip.zoom, dx: clip.dx, dy: clip.dy)
                     }
                     let prepared = Prepared(job.fx, lut: job.cube, aspect: img.extent.width / img.extent.height)
-                    img = applyFX(img, job.fx, prepared, time: now)
+                    let placed = job.fx.locked(clip, clip.sourceTime(local), img.extent.size, job.tracks)
+                    let ready = autoMasks(prepared, job.fx, img, Segmenter(), key: "foto", accurate: true)
+                    img = applyFX(img, placed, ready, time: now)
+                    img = LayerRenderer().draw(job.layers, on: img, time: now)
                     img = TextCache().draw(job.texts, on: img, time: now)
                     let source = clip.isVideo ? first.url : clip.url
                     let asset = clip.isVideo ? nil : clip.assetID
-                    let untouched = !clip.isVideo && job.fx == FX() && job.texts.isEmpty && ratio == 0 && options.resolution == 0
+                    let untouched = !clip.isVideo && job.fx == FX() && job.texts.isEmpty && job.layers.isEmpty && clip.geometry == nil && ratio == 0 && options.resolution == 0
                         && clip.zoom == 1 && clip.dx == 0 && clip.dy == 0
 
                     if options.kind == .photo {
@@ -1540,7 +1636,10 @@ extension Editor {
                         part.transition = 0
                         if clip.isVideo {
                             // ambil 3 detik di sekitar garis waktu
-                            let span = 3 * clip.speed
+                            let pace = clip.speedNow(local)
+                            part.speed = pace
+                            part.speedCurve = nil
+                            let span = 3 * pace
                             part.start = max(clip.start, min(clip.sourceTime(local) - span / 2, clip.end - span))
                             part.end = min(clip.end, part.start + span)
                         } else if !clip.isLive {
@@ -1571,6 +1670,7 @@ extension Editor {
 
 struct MediaPicker: UIViewControllerRepresentable {
     var videosOnly = false
+    var imagesOnly = false
     var limit = 0
     let done: ([Picked]) -> Void
 
@@ -1581,6 +1681,7 @@ struct MediaPicker: UIViewControllerRepresentable {
         c.selection = .ordered
         c.preferredAssetRepresentationMode = .current
         c.filter = videosOnly ? .videos : .any(of: [.images, .videos])
+        if imagesOnly { c.filter = .images }
         let vc = PHPickerViewController(configuration: c)
         vc.delegate = context.coordinator
         return vc
@@ -1651,13 +1752,14 @@ struct MediaPicker: UIViewControllerRepresentable {
 
 // MARK: - Layar utama
 
-enum SheetKind: Int, Identifiable { case media, musicVideo, export; var id: Int { rawValue } }
+enum SheetKind: Int, Identifiable { case media, musicVideo, export, layer; var id: Int { rawValue } }
 enum Tool: String, CaseIterable {
-    case edit = "Edit", size = "Ukuran", color = "Warna", lut = "LUT", mask = "Mask", rays = "God Rays", effect = "Efek", text = "Teks", preset = "Preset", audio = "Audio"
+    case edit = "Edit", size = "Ukuran", crop = "Crop", layer = "Layer", grade = "Tiru Warna", light = "Lampu", color = "Warna", lut = "LUT", mask = "Mask", rays = "God Rays", effect = "Efek", text = "Teks", preset = "Preset", audio = "Audio"
 }
 
 struct RootView: View {
-    @StateObject private var ed = Editor()
+    @ObservedObject var ed: Editor
+    let back: () -> Void
     @State private var tool = Tool.edit
     @State private var sheet: SheetKind?
     @State private var importing = false
@@ -1665,7 +1767,6 @@ struct RootView: View {
     @State private var touching = false
     @State private var dragStart = CGPoint.zero
     @State private var zoomStart: Double?
-    @State private var askNew = false
 
     var body: some View {
         VStack(spacing: 6) {
@@ -1686,6 +1787,8 @@ struct RootView: View {
                 }
             case .export:
                 ExportView(ed: ed)
+            case .layer:
+                MediaPicker { items in for item in items { ed.addLayer(item) } }
             }
         }
         .fileImporter(isPresented: $importing,
@@ -1694,9 +1797,6 @@ struct RootView: View {
             if importingLUT { ed.importLUT(url) } else { ed.addMusic(url, scoped: true) }
         }
         .overlay { if let p = ed.progress { busy(p) } }
-        .confirmationDialog("Mulai proyek baru? Proyek sekarang dihapus.", isPresented: $askNew, titleVisibility: .visible) {
-            Button("Proyek baru", role: .destructive) { ed.newProject() }
-        }
         .onChange(of: tool) { t in
             ed.painting = false
             ed.showMask = false
@@ -1706,9 +1806,9 @@ struct RootView: View {
 
     var header: some View {
         HStack {
+            Button(action: back) { Image(systemName: "chevron.left") }
             Text("PIXI").font(.system(size: 22, weight: .heavy, design: .rounded))
             Spacer()
-            Button { askNew = true } label: { Image(systemName: "doc.badge.plus") }
             Button { ed.undo() } label: { Image(systemName: "arrow.uturn.backward") }.disabled(ed.undoStack.isEmpty)
             Button { ed.redo() } label: { Image(systemName: "arrow.uturn.forward") }.disabled(ed.redoStack.isEmpty)
             Image(systemName: "circle.lefthalf.filled")
@@ -1756,10 +1856,21 @@ struct RootView: View {
     }
 
     @ViewBuilder func markers(_ size: CGSize) -> some View {
-        if tool == .rays, let r = ed.fx.rays.first(where: { $0.id == ed.selRay }) {
-            Image(systemName: "sun.max.fill").foregroundColor(.yellow).shadow(radius: 3)
-                .position(x: (CGFloat(r.x) + offsetAt(r.keys, ed.playhead).x) * size.width,
-                          y: (CGFloat(r.y) + offsetAt(r.keys, ed.playhead).y) * size.height)
+        if tool == .rays, let r = ed.fx.rays.first(where: { $0.id == ed.selRay }), let t = ed.trackShift(r) {
+            Image(systemName: r.lockFile == nil ? "sun.max.fill" : "sun.max.circle.fill")
+                .foregroundColor(.yellow).shadow(radius: 3)
+                .position(x: (CGFloat(r.x) + offsetAt(r.keys, ed.playhead).x + t.x) * size.width,
+                          y: (CGFloat(r.y) + offsetAt(r.keys, ed.playhead).y + t.y) * size.height)
+        }
+        if tool == .light {
+            ForEach(ed.fx.lamps ?? []) { l in
+                ZStack {
+                    Circle().fill(Color(red: l.red, green: l.green, blue: l.blue).opacity(0.35))
+                        .frame(width: 44, height: 44)
+                    Circle().stroke(Color.white, lineWidth: ed.selLamp == l.id ? 3 : 1).frame(width: 24, height: 24)
+                }
+                .position(x: CGFloat(l.x) * size.width, y: CGFloat(l.y) * size.height)
+            }
         }
         if tool == .mask, let m = ed.fx.masks.first(where: { $0.id == ed.selMask }) {
             if m.kind == .radial {
@@ -1780,6 +1891,11 @@ struct RootView: View {
     var pinch: some Gesture {
         MagnificationGesture()
             .onChanged { v in
+                if tool == .layer, let n = ed.selectedLayer {
+                    if zoomStart == nil { zoomStart = ed.layers[n].scale }
+                    ed.layers[n].scale = min(max((zoomStart ?? 0.5) * Double(v), 0.05), 3)
+                    return
+                }
                 guard tool == .edit || tool == .size, let i = ed.currentClip else { return }
                 if zoomStart == nil { zoomStart = ed.clips[i].zoom }
                 ed.clips[i].zoom = min(max((zoomStart ?? 1) * Double(v), 0.2), 6)
@@ -1795,21 +1911,38 @@ struct RootView: View {
                 if first {
                     touching = true
                     if let i = ed.currentClip { dragStart = CGPoint(x: ed.clips[i].dx, y: ed.clips[i].dy) }
+                    if tool == .layer, let n = ed.selectedLayer { dragStart = CGPoint(x: ed.layers[n].x, y: ed.layers[n].y) }
                 }
                 switch tool {
                 case .edit, .size:
                     guard zoomStart == nil, let i = ed.currentClip else { return }
                     ed.clips[i].dx = Double(dragStart.x + v.translation.width / size.width)
                     ed.clips[i].dy = Double(dragStart.y + v.translation.height / size.height)
+                case .layer:
+                    guard zoomStart == nil, let n = ed.selectedLayer else { return }
+                    ed.layers[n].x = Double(dragStart.x + v.translation.width / size.width)
+                    ed.layers[n].y = Double(dragStart.y + v.translation.height / size.height)
+                case .light:
+                    // sentuhan pertama memilih lampu terdekat
+                    if first, let near = (ed.fx.lamps ?? []).min(by: {
+                        hypot($0.x - Double(p.x), $0.y - Double(p.y)) < hypot($1.x - Double(p.x), $1.y - Double(p.y))
+                    }), hypot(near.x - Double(p.x), near.y - Double(p.y)) < 0.12 {
+                        ed.selLamp = near.id
+                    }
+                    guard let i = ed.fx.lamps?.firstIndex(where: { $0.id == ed.selLamp }) else { return }
+                    ed.fx.lamps?[i].x = Double(p.x)
+                    ed.fx.lamps?[i].y = Double(p.y)
                 case .rays:
                     guard let i = ed.fx.rays.firstIndex(where: { $0.id == ed.selRay }) else { return }
                     if ed.painting {
                         paint(&ed.fx.rays[i].area, p, first)
                     } else if ed.fx.rays[i].keys.isEmpty {
-                        ed.fx.rays[i].x = Double(p.x)
-                        ed.fx.rays[i].y = Double(p.y)
+                        let t = ed.trackShift(ed.fx.rays[i]) ?? .zero
+                        ed.fx.rays[i].x = Double(p.x - t.x)
+                        ed.fx.rays[i].y = Double(p.y - t.y)
                     } else {
-                        let d = CGPoint(x: p.x - CGFloat(ed.fx.rays[i].x), y: p.y - CGFloat(ed.fx.rays[i].y))
+                        let t = ed.trackShift(ed.fx.rays[i]) ?? .zero
+                        let d = CGPoint(x: p.x - t.x - CGFloat(ed.fx.rays[i].x), y: p.y - t.y - CGFloat(ed.fx.rays[i].y))
                         setKey(&ed.fx.rays[i].keys, ed.playhead, d)
                     }
                 case .mask:
@@ -1826,7 +1959,7 @@ struct RootView: View {
                         ed.fx.masks[i].p1 = p
                     case .brush: paint(&ed.fx.masks[i].strokes, p, first)
                     case .color: ed.pickColor(p)
-                    case .luma: break
+                    case .luma, .person, .sky: break
                     }
                 default: break
                 }
@@ -1854,6 +1987,10 @@ struct RootView: View {
                 switch tool {
                 case .edit: EditPanel(ed: ed)
                 case .size: SizePanel(ed: ed)
+                case .crop: CropPanel(ed: ed)
+                case .layer: LayerPanel(ed: ed) { sheet = .layer }
+                case .grade: GradePanel(ed: ed)
+                case .light: LampPanel(ed: ed)
                 case .color: AdjustPanel(adjust: $ed.fx.adjust)
                 case .lut: lutPanel
                 case .mask: MaskPanel(ed: ed)
@@ -1864,7 +2001,7 @@ struct RootView: View {
                 case .audio: audioPanel
                 }
             }.padding(.horizontal).font(.footnote)
-        }.frame(height: 190)
+        }.frame(height: 210)
     }
 
     @ViewBuilder var lutPanel: some View {
@@ -1968,7 +2105,8 @@ struct RootView: View {
             Color.black.opacity(0.85).ignoresSafeArea()
             VStack(spacing: 14) {
                 ProgressView(value: min(max(p, 0), 1)).tint(.cyan).frame(width: 220)
-                Text("Mengekspor \(Int(p * 100))%. Jangan tutup aplikasi.").font(.footnote)
+                Text("Memproses \(Int(p * 100))%. Jangan tutup aplikasi.").font(.footnote)
+                if !ed.stage.isEmpty { Text(ed.stage).font(.caption).foregroundColor(.gray) }
             }
         }
     }
@@ -1979,42 +2117,83 @@ struct RootView: View {
 struct Timeline: View {
     @ObservedObject var ed: Editor
     let add: () -> Void
-    @State var pps: CGFloat = 40
+    @State var pps: CGFloat = 40      // lebar satu detik, diubah dengan cubit
+    @State var pinchStart: CGFloat?
+    @State var lastDrag: CGFloat?
     @State var baseClip: Clip?
     @State var baseMusic: MusicSeg?
+    @State var baseLayer: PixLayer?
 
     var body: some View {
         HStack(spacing: 4) {
-            VStack(spacing: 14) {
-                Button { pps = min(pps * 1.4, 160) } label: { Image(systemName: "plus.magnifyingglass") }
-                Button { pps = max(pps / 1.4, 10) } label: { Image(systemName: "minus.magnifyingglass") }
-            }.padding(.leading, 6)
-            ScrollView(.horizontal, showsIndicators: false) {
+            GeometryReader { g in
                 ZStack(alignment: .topLeading) {
+                    Color.white.opacity(0.001)
                     VStack(alignment: .leading, spacing: 4) {
                         ruler
                         clipRow
+                        if !ed.layers.isEmpty { layerRow }
                         musicRow
                     }
-                    Rectangle().fill(Color.white).frame(width: 2, height: 110)
-                        .offset(x: CGFloat(ed.playhead) * pps).allowsHitTesting(false)
-                }.padding(.horizontal, 20)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .offset(x: g.size.width / 2 - CGFloat(ed.playhead) * pps)
+                    Rectangle().fill(Color.white).frame(width: 2, height: g.size.height)
+                        .offset(x: g.size.width / 2 - 1).allowsHitTesting(false)
+                }
+                .frame(width: g.size.width, height: g.size.height, alignment: .topLeading)
+                .clipped()
+                .contentShape(Rectangle())
+                .gesture(scrub)
+                .simultaneousGesture(zoom)
             }
             Button(action: add) {
                 Image(systemName: "plus").foregroundColor(.black).frame(width: 36, height: 50)
                     .background(Color.white).cornerRadius(6)
             }.padding(.trailing, 6)
-        }.frame(height: 112)
+        }.frame(height: ed.layers.isEmpty ? 110 : 160)
     }
 
-    // ketuk atau geser penggaris untuk pindah waktu
+    // geser satu jari untuk pindah waktu
+    var scrub: some Gesture {
+        DragGesture(minimumDistance: 6)
+            .onChanged { v in
+                if pinchStart != nil { lastDrag = nil; return }
+                if ed.playing { ed.pause() }
+                if let last = lastDrag { ed.seek(ed.playhead - Double((v.translation.width - last) / pps)) }
+                lastDrag = v.translation.width
+            }
+            .onEnded { _ in lastDrag = nil }
+    }
+
+    // dua jari untuk melebarkan atau merapatkan
+    var zoom: some Gesture {
+        MagnificationGesture()
+            .onChanged { v in
+                if pinchStart == nil { pinchStart = pps }
+                pps = min(max((pinchStart ?? 40) * v, 6), 300)
+            }
+            .onEnded { _ in pinchStart = nil }
+    }
+
+    var step: Double {
+        let options: [Double] = [0.2, 0.5, 1, 2, 5, 10, 30]
+        return options.first { CGFloat($0) * pps >= 48 } ?? 60
+    }
+
     var ruler: some View {
-        let width = max(CGFloat(ed.total) * pps, 100)
-        return Rectangle().fill(Color.white.opacity(0.12)).frame(width: width, height: 14)
-            .highPriorityGesture(DragGesture(minimumDistance: 0).onChanged { v in
-                ed.pause()
-                ed.seek(Double(v.location.x / pps))
-            })
+        let width = max(CGFloat(ed.total) * pps, 1)
+        let count = Int(ed.total / step) + 1
+        return ZStack(alignment: .topLeading) {
+            Color.clear.frame(width: width, height: 14)
+            ForEach(0..<count, id: \.self) { i in
+                Text(label(Double(i) * step)).font(.system(size: 9)).foregroundColor(.gray)
+                    .offset(x: CGFloat(Double(i) * step) * pps)
+            }
+        }
+    }
+
+    func label(_ t: Double) -> String {
+        step < 1 ? String(format: "%.1f", t) : String(format: "%02d:%02d", Int(t) / 60, Int(t) % 60)
     }
 
     var clipRow: some View {
@@ -2027,7 +2206,11 @@ struct Timeline: View {
         let on = ed.selected == clip.id
         let width = max(CGFloat(clip.length) * pps, 8)
         return ZStack(alignment: .bottomLeading) {
-            if let t = clip.thumb { Image(uiImage: t).resizable().scaledToFill().frame(width: width, height: 50).clipped() }
+            if let t = clip.thumb {
+                Rectangle().fill(ImagePaint(image: Image(uiImage: t), scale: 50 / max(t.size.height, 1)))
+            } else {
+                Color.gray.opacity(0.4)
+            }
             HStack(spacing: 3) {
                 if clip.isLive { Image(systemName: "livephoto") }
                 Text(String(format: "%.1fs", clip.length))
@@ -2044,6 +2227,38 @@ struct Timeline: View {
         }
         .overlay(alignment: .leading) { if on { clipHandle(clip, left: true) } }
         .overlay(alignment: .trailing) { if on { clipHandle(clip, left: false) } }
+    }
+
+    var layerRow: some View {
+        ZStack(alignment: .topLeading) {
+            Color.clear.frame(width: max(CGFloat(ed.total) * pps, 1), height: 46)
+            ForEach(Array(ed.layers.enumerated()), id: \.element.id) { item in
+                layerBlock(item.element)
+                    .offset(x: CGFloat(item.element.at) * pps, y: CGFloat(item.offset % 2) * 23)
+            }
+        }
+    }
+
+    func layerBlock(_ layer: PixLayer) -> some View {
+        let on = ed.selected == layer.id
+        return Text(layer.isVideo ? "Layer video" : "Layer foto").font(.system(size: 10)).padding(.horizontal, 18)
+            .frame(width: max(CGFloat(layer.length) * pps, 36), height: 22, alignment: .leading)
+            .background(Color.purple.opacity(0.7))
+            .clipped()
+            .overlay(Rectangle().stroke(on ? Color.cyan : Color.clear, lineWidth: 2))
+            .contentShape(Rectangle())
+            .onTapGesture { ed.selected = layer.id }
+            .overlay(alignment: .leading) { if on { layerHandle(layer, left: true) } }
+            .overlay(alignment: .trailing) { if on { layerHandle(layer, left: false) } }
+    }
+
+    func layerHandle(_ layer: PixLayer, left: Bool) -> some View {
+        handleShape.highPriorityGesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+            .onChanged { v in
+                if baseLayer == nil { baseLayer = layer }
+                if let b = baseLayer { ed.trimLayer(b, seconds: Double(v.translation.width / pps), left: left) }
+            }
+            .onEnded { _ in baseLayer = nil })
     }
 
     var handleShape: some View {
@@ -2148,7 +2363,10 @@ struct EditPanel: View {
             action("trash", "Hapus") { ed.delete() }
         }
         if let i = ed.selectedIndex {
-            if ed.clips[i].isVideo { speedControl(i) }
+            if ed.clips[i].isVideo {
+                if ed.clips[i].speedCurve == nil { speedControl(i) }
+                SpeedCurvePanel(ed: ed, id: ed.clips[i].id)
+            }
             HStack {
                 ForEach(transitionNames.indices, id: \.self) { t in
                     Chip(title: transitionNames[t], on: ed.clips[i].transition == t) {
@@ -2214,7 +2432,7 @@ struct SizePanel: View {
     }
 
     func cover(_ i: Int) -> Double {
-        let c = ed.canvas, s = ed.clips[i].size
+        let c = ed.canvas, s = geoSize(ed.clips[i])
         let fit = min(c.width / s.width, c.height / s.height)
         let fill = max(c.width / s.width, c.height / s.height)
         return Double(fill / fit)
@@ -2335,6 +2553,11 @@ struct MaskPanel: View {
         case .luma:
             ParamSlider(title: "Terang min", value: m.low, range: 0...1)
             ParamSlider(title: "Terang maks", value: m.high, range: 0...1)
+        case .person:
+            Text("Orang dideteksi otomatis. Ketuk Balik untuk memilih latarnya.").foregroundColor(.cyan)
+        case .sky:
+            Text("Langit dideteksi otomatis (perkiraan). Atur Toleransi kalau kurang pas.").foregroundColor(.cyan)
+            ParamSlider(title: "Toleransi", value: m.tolerance, range: 0.05...1)
         }
         HStack {
             Button("+ Keyframe (\(m.wrappedValue.keys.count))") { ed.toggleKeyMask(remove: false) }
@@ -2396,6 +2619,12 @@ struct RayPanel: View {
                 ed.fx.rays.removeAll { $0.id == ed.selRay }
                 ed.selRay = ed.fx.rays.last?.id
             }
+        }
+        if r.wrappedValue.lockFile == nil {
+            Button { ed.lockRay() } label: { Label("Kunci ke video (ikut pemandangan)", systemImage: "lock") }
+            Text("Taruh matahari di tempatnya dulu, baru kunci").foregroundColor(.gray)
+        } else {
+            Button { ed.unlockRay() } label: { Label("Terkunci ke pemandangan, ketuk untuk lepas", systemImage: "lock.fill") }
         }
         HStack {
             Button("+ Keyframe (\(r.wrappedValue.keys.count))") { ed.toggleKeyRay(remove: false) }
@@ -2465,7 +2694,6 @@ struct ExportView: View {
 
 let mediaFolder = docs.appendingPathComponent("media")
 let presetFolder = docs.appendingPathComponent("presets")
-let projectFile = docs.appendingPathComponent("project.json")
 
 // file impor disimpan permanen supaya proyek bisa dibuka lagi
 func mediaURL(_ ext: String) -> URL {
@@ -2482,6 +2710,8 @@ struct Project: Codable, Equatable {
     var fx = FX()
     var ratio = 0
     var videoVolume = 1.0
+    var tracks: [String: [Key]]? = nil
+    var layers: [PixLayer]? = nil
 }
 
 struct TextItem: Identifiable, Codable, Equatable {
@@ -2517,7 +2747,11 @@ extension FX {
     // isi posisi mask dan sinar sesuai waktu
     func at(_ t: Double) -> FX {
         var f = self
-        for i in f.rays.indices { f.rays[i].shift = offsetAt(f.rays[i].keys, t) }
+        for i in f.rays.indices {
+            let k = offsetAt(f.rays[i].keys, t)
+            f.rays[i].shift.x += k.x
+            f.rays[i].shift.y += k.y
+        }
         for i in f.masks.indices { f.masks[i].shift = offsetAt(f.masks[i].keys, t) }
         return f
     }
@@ -2774,7 +3008,9 @@ func waveform(_ url: URL) -> [Float] {
 
 extension Editor {
     var project: Project {
-        Project(clips: clips, music: music, texts: texts, fx: fx, ratio: ratio, videoVolume: videoVolume)
+        Project(clips: clips, music: music, texts: texts, fx: fx, ratio: ratio, videoVolume: videoVolume,
+                tracks: tracks.isEmpty ? nil : tracks,
+                layers: layers.isEmpty ? nil : layers)
     }
 
     func apply(_ p: Project) {
@@ -2785,11 +3021,16 @@ extension Editor {
         fx = p.fx
         ratio = p.ratio
         videoVolume = p.videoVolume
+        tracks = p.tracks ?? [:]
+        layers = p.layers ?? []
         refresh()
     }
 
     func saveNow() {
-        if let data = try? JSONEncoder().encode(committed) { try? data.write(to: projectFile, options: .atomic) }
+        guard let id = projectID else { return }
+        if committed.clips.isEmpty { try? FileManager.default.removeItem(at: projectURL(id)); return }
+        try? FileManager.default.createDirectory(at: projectFolder, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(committed) { try? data.write(to: projectURL(id), options: .atomic) }
     }
 
     // perubahan dicatat setelah diam setengah detik
@@ -2829,8 +3070,8 @@ extension Editor {
         saveNow()
     }
 
-    func restore() {
-        guard let data = try? Data(contentsOf: projectFile),
+    func restore(_ id: String) {
+        guard let data = try? Data(contentsOf: projectURL(id)),
               var p = try? JSONDecoder().decode(Project.self, from: data) else { return }
         p.clips = p.clips.compactMap { (old: Clip) -> Clip? in
             var c = old
@@ -2845,19 +3086,13 @@ extension Editor {
             s.url = rebase(s.url)
             return FileManager.default.fileExists(atPath: s.url.path) ? s : nil
         }
+        p.layers = p.layers?.compactMap { (old: PixLayer) -> PixLayer? in
+            var l = old
+            l.url = rebase(l.url)
+            return FileManager.default.fileExists(atPath: l.url.path) ? l : nil
+        }
         committed = p
         apply(p)
-    }
-
-    func newProject() {
-        apply(Project())
-        selected = nil
-        playhead = 0
-        undoStack = []
-        redoStack = []
-        committed = Project()
-        saveNow()
-        try? FileManager.default.removeItem(at: mediaFolder)
     }
 
     func refreshPresets() {
@@ -2978,6 +3213,1823 @@ struct PresetPanel: View {
                 Button(p) { ed.loadPreset(p) }
                 Spacer()
                 Button { ed.deletePreset(p) } label: { Image(systemName: "trash") }
+            }
+        }
+    }
+}
+
+// MARK: - Lacak gerakan kamera
+
+// seberapa jauh pemandangan bergeser (kiri atas, 0...1) sejak sinar dikunci
+func trackedOffset(_ path: [Key], from: Double, to: Double) -> CGPoint {
+    let a = offsetAt(path, from), b = offsetAt(path, to)
+    return CGPoint(x: b.x - a.x, y: b.y - a.y)
+}
+
+// ubah pergeseran di video sumber menjadi pergeseran di kanvas
+func canvasShift(_ d: CGPoint, _ clip: Clip, _ canvas: CGSize) -> CGPoint {
+    var x = d.x * clip.size.width, y = d.y * clip.size.height
+    if let g = clip.geometry {
+        if g.flipH { x = -x }
+        if g.flipV { y = -y }
+        for _ in 0..<(g.turns % 4) { (x, y) = (-y, x) }
+        let a = CGFloat(g.angle) * .pi / 180
+        (x, y) = (x * cos(a) - y * sin(a), x * sin(a) + y * cos(a))
+    }
+    let shaped = geoSize(clip)
+    let s = min(canvas.width / shaped.width, canvas.height / shaped.height) * CGFloat(clip.zoom)
+    return CGPoint(x: x * s / canvas.width, y: y * s / canvas.height)
+}
+
+extension FX {
+    func locked(_ clip: Clip, _ time: Double, _ canvas: CGSize, _ tracks: [String: [Key]]) -> FX {
+        var f = self
+        f.rays = rays.compactMap { (ray: Ray) -> Ray? in
+            guard let file = ray.lockFile else { return ray }
+            guard clip.mediaURL?.lastPathComponent == file, let path = tracks[file] else { return nil }
+            var out = ray
+            out.shift = canvasShift(trackedOffset(path, from: ray.lockTime ?? 0, to: time), clip, canvas)
+            return out
+        }
+        return f
+    }
+}
+
+func register(_ current: CGImage, _ previous: CGImage) -> CGPoint? {
+    let request = VNTranslationalImageRegistrationRequest(targetedCGImage: previous, options: [:])
+    try? VNImageRequestHandler(cgImage: current, options: [:]).perform([request])
+    guard let result = request.results?.first as? VNImageTranslationAlignmentObservation else { return nil }
+    return CGPoint(x: result.alignmentTransform.tx, y: result.alignmentTransform.ty)
+}
+
+func cameraPath(_ clip: Clip, progress: (Double) -> Void) throws -> [Key] {
+    var whole = clip
+    whole.start = 0
+    whole.end = clip.isVideo ? clip.duration : clip.motionLength
+    let source = try FrameSource(whole)
+    let count = max(2, Int(whole.end * 15))
+    var path: [Key] = []
+    var previous: CGImage?
+    var x = 0.0, y = 0.0
+    var signX: CGFloat = 1, signY: CGFloat = 1
+
+    for i in 0..<count {
+        autoreleasepool {
+            let t = Double(i) / 15
+            guard let frame = source.frame(at: t, blend: false) else { return }
+            let k = 360 / frame.extent.width
+            let small = normalize(frame.transformed(by: CGAffineTransform(scaleX: k, y: k)))
+            let rect = small.extent.integral
+            guard let cg = gpu.createCGImage(small, from: rect) else { return }
+            if let old = previous {
+                if let d = register(cg, old) {
+                    x += Double(signX * d.x / rect.width)
+                    y -= Double(signY * d.y / rect.height)
+                }
+            } else {
+                // kalibrasi arah dengan geseran yang sudah diketahui
+                let moved = small.clampedToExtent()
+                    .transformed(by: CGAffineTransform(translationX: 16, y: 10)).cropped(to: small.extent)
+                if let test = gpu.createCGImage(moved, from: rect), let d = register(test, cg) {
+                    if d.x < 0 { signX = -1 }
+                    if d.y < 0 { signY = -1 }
+                }
+            }
+            previous = cg
+            path.append(Key(t: t, dx: x, dy: y))
+        }
+        if i % 5 == 0 { progress(Double(i) / Double(count)) }
+    }
+    return path
+}
+
+extension Editor {
+    // nil berarti sinar ini tidak tampil di klip sekarang
+    func trackShift(_ ray: Ray) -> CGPoint? {
+        guard let file = ray.lockFile else { return .zero }
+        guard let i = currentClip, clips[i].mediaURL?.lastPathComponent == file, let path = tracks[file] else { return nil }
+        let time = clips[i].sourceTime(playhead - offset(of: i))
+        return canvasShift(trackedOffset(path, from: ray.lockTime ?? 0, to: time), clips[i], canvas)
+    }
+
+    func lockRay() {
+        pause()
+        guard progress == nil, let id = selRay, let i = currentClip, let url = clips[i].mediaURL else {
+            say("Taruh garis waktu di video atau Foto Live"); return
+        }
+        let clip = clips[i]
+        let file = url.lastPathComponent
+        let time = clip.sourceTime(playhead - offset(of: i))
+        func finish() {
+            guard let j = fx.rays.firstIndex(where: { $0.id == id }) else { return }
+            fx.rays[j].keys = []
+            fx.rays[j].lockFile = file
+            fx.rays[j].lockTime = time
+            say("Terkunci. Putar videonya")
+        }
+        if tracks[file] != nil { finish(); return }
+        progress = 0
+        DispatchQueue.global(qos: .userInitiated).async {
+            let path = try? cameraPath(clip) { p in
+                DispatchQueue.main.async { if self.progress != nil { self.progress = p } }
+            }
+            DispatchQueue.main.async {
+                self.progress = nil
+                guard let found = path, !found.isEmpty else { self.say("Gagal membaca gerakan video"); return }
+                self.tracks[file] = found
+                finish()
+            }
+        }
+    }
+
+    // saat dilepas, matahari tetap di posisi yang sedang terlihat
+    func unlockRay() {
+        guard let j = fx.rays.firstIndex(where: { $0.id == selRay }) else { return }
+        let t = trackShift(fx.rays[j]) ?? .zero
+        fx.rays[j].x += Double(t.x)
+        fx.rays[j].y += Double(t.y)
+        fx.rays[j].lockFile = nil
+        fx.rays[j].lockTime = nil
+    }
+}
+
+// MARK: - Crop, putar, cermin
+
+struct ClipGeometry: Codable, Equatable {
+    var turns = 0            // putaran 90 derajat searah jarum jam
+    var angle = 0.0          // luruskan
+    var flipH = false, flipV = false
+    var left = 0.0, right = 0.0, top = 0.0, bottom = 0.0
+
+    func fit(_ size: CGSize) -> CGFloat {
+        if angle == 0 { return 1 }
+        let a = abs(CGFloat(angle) * .pi / 180)
+        let r = max(size.width / size.height, size.height / size.width)
+        return 1 / (cos(a) + sin(a) * r)
+    }
+}
+
+func applyGeometry(_ img: CIImage, _ geometry: ClipGeometry?) -> CIImage {
+    guard let g = geometry else { return img }
+    var out = normalize(img)
+    if g.flipH { out = normalize(out.transformed(by: CGAffineTransform(scaleX: -1, y: 1))) }
+    if g.flipV { out = normalize(out.transformed(by: CGAffineTransform(scaleX: 1, y: -1))) }
+    if g.turns % 4 != 0 {
+        out = normalize(out.transformed(by: CGAffineTransform(rotationAngle: -CGFloat.pi / 2 * CGFloat(g.turns % 4))))
+    }
+    if g.angle != 0 {
+        let e = out.extent
+        let k = g.fit(e.size)
+        let move = CGAffineTransform(translationX: -e.midX, y: -e.midY)
+        let turn = CGAffineTransform(rotationAngle: -CGFloat(g.angle) * .pi / 180)
+        let box = CGRect(x: -e.width * k / 2, y: -e.height * k / 2, width: e.width * k, height: e.height * k)
+        out = normalize(out.transformed(by: move.concatenating(turn)).cropped(to: box))
+    }
+    let e = out.extent
+    let box = CGRect(x: e.minX + e.width * CGFloat(g.left), y: e.minY + e.height * CGFloat(g.bottom),
+                     width: e.width * CGFloat(1 - g.left - g.right), height: e.height * CGFloat(1 - g.top - g.bottom))
+    return normalize(out.cropped(to: box))
+}
+
+func geoSize(_ clip: Clip) -> CGSize {
+    guard let g = clip.geometry else { return clip.size }
+    var s = clip.size
+    if g.turns % 2 != 0 { s = CGSize(width: s.height, height: s.width) }
+    let k = g.fit(s)
+    return CGSize(width: s.width * k * CGFloat(1 - g.left - g.right),
+                  height: s.height * k * CGFloat(1 - g.top - g.bottom))
+}
+
+struct CropPanel: View {
+    @ObservedObject var ed: Editor
+
+    var body: some View {
+        if let i = ed.currentClip {
+            let g = binding(ed.clips[i].id)
+            HStack(spacing: 18) {
+                Button { g.wrappedValue.turns = (g.wrappedValue.turns + 1) % 4 } label: { Label("Putar", systemImage: "rotate.right") }
+                Button { g.wrappedValue.flipH.toggle() } label: { Label("Cermin", systemImage: "arrow.left.and.right") }
+                Button { g.wrappedValue.flipV.toggle() } label: { Label("Balik", systemImage: "arrow.up.and.down") }
+            }
+            ParamSlider(title: "Luruskan", value: g.angle, range: -45...45)
+            percent("Potong kiri", g.left)
+            percent("Potong kanan", g.right)
+            percent("Potong atas", g.top)
+            percent("Potong bawah", g.bottom)
+            Button("Reset crop") { ed.setGeometry(nil, i) }
+        } else {
+            Text("Tambah foto atau video dulu").foregroundColor(.gray)
+        }
+    }
+
+    func percent(_ title: String, _ value: Binding<Double>) -> some View {
+        HStack {
+            Text(title).frame(width: 82, alignment: .leading)
+            Slider(value: value, in: 0...0.45).tint(.cyan)
+            Text("\(Int(value.wrappedValue * 100))%").monospacedDigit().frame(width: 34)
+        }
+    }
+
+    func binding(_ id: UUID) -> Binding<ClipGeometry> {
+        Binding(
+            get: { ed.clips.first { $0.id == id }?.geometry ?? ClipGeometry() },
+            set: { v in
+                if let i = ed.clips.firstIndex(where: { $0.id == id }) { ed.setGeometry(v, i) }
+            })
+    }
+}
+
+extension Editor {
+    func setGeometry(_ g: ClipGeometry?, _ i: Int) {
+        guard clips.indices.contains(i) else { return }
+        clips[i].geometry = (g == ClipGeometry()) ? nil : g
+        needsPrepare = true
+        dirty = true
+    }
+}
+
+// MARK: - Kurva kecepatan (0,1x sampai 10x)
+
+extension Clip {
+    var usesCurve: Bool { isVideo && speedCurve != nil }
+
+    // posisi 0...1 di video sumber -> kecepatan
+    func curveSpeed(_ u: Double) -> Double {
+        guard let c = speedCurve else { return speed }
+        return pow(10, 2 * Double(curveValue(c, Float(u))) - 1)
+    }
+
+    var curveLength: Double {
+        let piece = (end - start) / 60
+        var total = 0.0
+        for i in 0..<60 { total += piece / curveSpeed((Double(i) + 0.5) / 60) }
+        return total
+    }
+
+    func curveSource(_ local: Double) -> Double {
+        let piece = (end - start) / 60
+        var passed = 0.0
+        for i in 0..<60 {
+            let s = curveSpeed((Double(i) + 0.5) / 60)
+            let out = piece / s
+            if passed + out >= local { return start + Double(i) * piece + max(0, local - passed) * s }
+            passed += out
+        }
+        return end
+    }
+
+    func localTime(_ source: Double) -> Double {
+        if !usesCurve { return (source - start) / (isVideo ? speed : 1) }
+        let piece = (end - start) / 60
+        var passed = 0.0
+        for i in 0..<60 {
+            let s = curveSpeed((Double(i) + 0.5) / 60)
+            let from = start + Double(i) * piece
+            if source <= from + piece { return passed + max(0, source - from) / s }
+            passed += piece / s
+        }
+        return passed
+    }
+
+    func speedNow(_ local: Double) -> Double {
+        if !isVideo { return 1 }
+        if !usesCurve { return speed }
+        return curveSpeed((sourceTime(local) - start) / max(end - start, 0.001))
+    }
+
+    func curvePart(_ from: Double, _ to: Double) -> [Double]? {
+        guard let c = speedCurve else { return nil }
+        return (0..<5).map { (i: Int) -> Double in
+            Double(curveValue(c, Float(from + (to - from) * Double(i) / 4)))
+        }
+    }
+}
+
+let speedPresets: [(String, [Double])] = [
+    ("Montase", [0.5, 0.85, 0.15, 0.85, 0.5]),
+    ("Pahlawan", [0.8, 0.8, 0.2, 0.8, 0.8]),
+    ("Peluru", [0.85, 0.5, 0.05, 0.5, 0.85]),
+    ("Makin cepat", [0.3, 0.38, 0.5, 0.66, 0.85]),
+    ("Makin lambat", [0.85, 0.66, 0.5, 0.38, 0.2])
+]
+
+struct SpeedCurvePanel: View {
+    @ObservedObject var ed: Editor
+    let id: UUID
+
+    var body: some View {
+        let on = ed.clips.first { $0.id == id }?.speedCurve != nil
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack {
+                Chip(title: "Kecepatan tetap", on: !on) { setCurve(nil) }
+                Chip(title: "Kurva", on: on) { if !on { setCurve([0.5, 0.5, 0.5, 0.5, 0.5]) } }
+                ForEach(speedPresets.indices, id: \.self) { i in
+                    Chip(title: speedPresets[i].0, on: false) { setCurve(speedPresets[i].1) }
+                }
+            }
+        }.font(.caption2)
+        if on {
+            CurveEditor(points: Binding(
+                get: { ed.clips.first { $0.id == id }?.speedCurve ?? [0.5, 0.5, 0.5, 0.5, 0.5] },
+                set: { setCurve($0) }))
+            Text("Atas 10x, tengah 1x, bawah 0,1x. Geser titiknya.").foregroundColor(.gray)
+        }
+    }
+
+    func setCurve(_ curve: [Double]?) {
+        guard let i = ed.clips.firstIndex(where: { $0.id == id }) else { return }
+        ed.clips[i].speedCurve = curve
+        ed.changed()
+    }
+}
+
+// MARK: - Mask otomatis: orang dan langit
+
+final class Segmenter {
+    private var store: [String: CIImage] = [:]
+
+    func masks(_ img: CIImage, key: String, person: Bool, sky: Double?, accurate: Bool) -> [String: CIImage] {
+        var result: [String: CIImage] = [:]
+        if person {
+            let k = "orang|" + key
+            if store[k] == nil { remember(k, personMask(img, accurate: accurate)) }
+            if let m = store[k] { result["orang"] = m }
+        }
+        if let tolerance = sky {
+            let k = "langit|\(tolerance)|" + key
+            if store[k] == nil { remember(k, skyMask(img, tolerance: tolerance)) }
+            if let m = store[k] { result["langit"] = m }
+        }
+        return result
+    }
+
+    private func remember(_ key: String, _ value: CIImage?) {
+        if store.count > 6 { store.removeAll() }
+        if let v = value { store[key] = v }
+    }
+
+    private func personMask(_ img: CIImage, accurate: Bool) -> CIImage? {
+        let s = min(1, 1024 / max(img.extent.width, img.extent.height))
+        let small = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        guard let cg = gpu.createCGImage(small, from: small.extent.integral) else { return nil }
+        let request = VNGeneratePersonSegmentationRequest()
+        request.qualityLevel = accurate ? .accurate : .balanced
+        request.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([request])
+        guard let buffer = request.results?.first?.pixelBuffer else { return nil }
+        let red = CIVector(x: 1, y: 0, z: 0, w: 0)
+        return CIImage(cvPixelBuffer: buffer).applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": red, "inputGVector": red, "inputBVector": red,
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+            "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: 1)
+        ])
+    }
+
+    // perkiraan: daerah halus dan cukup terang yang tersambung dari tepi atas
+    private func skyMask(_ img: CIImage, tolerance: Double) -> CIImage? {
+        let w = 192
+        let h = max(2, Int(192 * img.extent.height / img.extent.width))
+        let small = normalize(img).transformed(by: CGAffineTransform(
+            scaleX: CGFloat(w) / img.extent.width, y: CGFloat(h) / img.extent.height))
+        var px = [UInt8](repeating: 0, count: w * h * 4)
+        gpu.render(small, toBitmap: &px, rowBytes: w * 4, bounds: CGRect(x: 0, y: 0, width: w, height: h),
+                   format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+
+        func lum(_ i: Int) -> Int { (Int(px[i * 4]) * 54 + Int(px[i * 4 + 1]) * 183 + Int(px[i * 4 + 2]) * 19) / 256 }
+        func candidate(_ i: Int) -> Bool {
+            let r = Int(px[i * 4]), g = Int(px[i * 4 + 1]), b = Int(px[i * 4 + 2])
+            let green = g * 100 > r * 106 && g * 100 > b * 106
+            return lum(i) > 55 && !green && i / w < h * 85 / 100
+        }
+        func difference(_ i: Int, _ j: Int) -> Int {
+            var d = 0
+            for c in 0..<3 { d += abs(Int(px[i * 4 + c]) - Int(px[j * 4 + c])) }
+            return d
+        }
+        func neighbors(_ i: Int) -> [Int] {
+            var out: [Int] = []
+            if i % w > 0 { out.append(i - 1) }
+            if i % w < w - 1 { out.append(i + 1) }
+            if i >= w { out.append(i - w) }
+            if i < w * (h - 1) { out.append(i + w) }
+            return out
+        }
+
+        let limit = 10 + Int(tolerance * 70)
+        var sky = [Bool](repeating: false, count: w * h)
+        var queue: [Int] = []
+        for x in 0..<w where candidate(x) { sky[x] = true; queue.append(x) }
+        while let i = queue.popLast() {
+            for j in neighbors(i) where !sky[j] && candidate(j) && difference(i, j) < limit {
+                sky[j] = true
+                queue.append(j)
+            }
+        }
+        // awan terang yang terkurung di tengah langit ikut dihitung
+        var ground = [Bool](repeating: false, count: w * h)
+        for x in 0..<w {
+            let i = w * (h - 1) + x
+            if !sky[i] { ground[i] = true; queue.append(i) }
+        }
+        while let i = queue.popLast() {
+            for j in neighbors(i) where !sky[j] && !ground[j] {
+                ground[j] = true
+                queue.append(j)
+            }
+        }
+        var bytes = [UInt8](repeating: 255, count: w * h * 4)
+        for i in 0..<(w * h) {
+            let on = sky[i] || (!ground[i] && lum(i) > 90)
+            let v: UInt8 = on ? 255 : 0
+            bytes[i * 4] = v
+            bytes[i * 4 + 1] = v
+            bytes[i * 4 + 2] = v
+        }
+        let mask = CIImage(bitmapData: Data(bytes), bytesPerRow: w * 4, size: CGSize(width: w, height: h),
+                           format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        return mask.clampedToExtent().applyingGaussianBlur(sigma: 1).cropped(to: mask.extent)
+    }
+}
+
+// isi mask otomatis yang dibutuhkan frame ini
+func autoMasks(_ p: Prepared, _ fx: FX, _ img: CIImage, _ seg: Segmenter, key: String, accurate: Bool) -> Prepared {
+    var out = p
+    let person = fx.masks.contains { $0.kind == .person } || (fx.grade?.separate == true) || !(fx.lamps ?? []).isEmpty
+    let sky = fx.masks.first { $0.kind == .sky }?.tolerance
+    if !person && sky == nil { return out }
+    out.auto = seg.masks(img, key: key, person: person, sky: sky, accurate: accurate)
+    return out
+}
+
+// MARK: - Layer foto/video dan chroma key
+
+struct PixLayer: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var url: URL
+    var isVideo: Bool
+    var duration: Double
+    var size: CGSize
+    var at = 0.0
+    var start = 0.0
+    var length = 3.0
+    var x = 0.5, y = 0.5
+    var scale = 0.5
+    var rotation = 0.0
+    var opacity = 1.0
+    var chroma = false
+    var keyR = 0.0, keyG = 1.0, keyB = 0.0
+    var tolerance = 0.3
+}
+
+func chromaCube(_ l: PixLayer) -> Cube {
+    let n = 32
+    let kr = Float(l.keyR), kg = Float(l.keyG), kb = Float(l.keyB)
+    let kcb = -0.1687 * kr - 0.3313 * kg + 0.5 * kb
+    let kcr = 0.5 * kr - 0.4187 * kg - 0.0813 * kb
+    let tol = Float(0.05 + l.tolerance * 0.5)
+    var d = [Float](repeating: 0, count: n * n * n * 4)
+    var i = 0
+    for bi in 0..<n {
+        for gi in 0..<n {
+            for ri in 0..<n {
+                var r = Float(ri) / 31, g = Float(gi) / 31, b = Float(bi) / 31
+                let cb = -0.1687 * r - 0.3313 * g + 0.5 * b
+                let cr = 0.5 * r - 0.4187 * g - 0.0813 * b
+                let dist = ((cb - kcb) * (cb - kcb) + (cr - kcr) * (cr - kcr)).squareRoot()
+                let a = min(max((dist - tol) / 0.1, 0), 1)
+                // buang pantulan warna di tepi
+                if dist < tol + 0.25 {
+                    if kg > kr && kg > kb { g = min(g, max(r, b)) }
+                    else if kb > kr && kb > kg { b = min(b, max(r, g)) }
+                    else { r = min(r, max(g, b)) }
+                }
+                d[i] = r * a
+                d[i + 1] = g * a
+                d[i + 2] = b * a
+                d[i + 3] = a
+                i += 4
+            }
+        }
+    }
+    return Cube(size: n, data: d.withUnsafeBufferPointer { Data(buffer: $0) })
+}
+
+final class LayerRenderer {
+    private var readers: [UUID: (source: FrameSource, time: Double)] = [:]
+    private var stills: [UUID: CIImage] = [:]
+    private var cubes: [String: Cube] = [:]
+
+    private func frame(_ l: PixLayer, _ time: Double) -> CIImage? {
+        if !l.isVideo {
+            if stills[l.id] == nil, let img = loadImage(l.url) {
+                let s = min(1, 2048 / max(img.extent.width, img.extent.height))
+                stills[l.id] = img.transformed(by: CGAffineTransform(scaleX: s, y: s)).insertingIntermediate()
+            }
+            return stills[l.id]
+        }
+        if let r = readers[l.id], time >= r.time - 0.001, time < r.time + 0.5 {
+            readers[l.id] = (r.source, time)
+            return r.source.frame(at: time, blend: false)
+        }
+        let clip = Clip(url: l.url, isVideo: true, duration: l.duration,
+                        start: max(0, min(time, l.duration - 0.1)), end: l.duration, size: l.size)
+        guard let source = try? FrameSource(clip) else { return nil }
+        readers[l.id] = (source, time)
+        return source.frame(at: time, blend: false)
+    }
+
+    func draw(_ layers: [PixLayer], on img: CIImage, time: Double) -> CIImage {
+        var out = img
+        let rect = img.extent
+        for l in layers where time >= l.at && time < l.at + l.length {
+            guard var top = frame(l, l.start + time - l.at) else { continue }
+            top = normalize(top)
+            if l.chroma {
+                let key = "\(l.keyR)|\(l.keyG)|\(l.keyB)|\(l.tolerance)"
+                if cubes[key] == nil {
+                    if cubes.count > 12 { cubes.removeAll() }
+                    cubes[key] = chromaCube(l)
+                }
+                if let c = cubes[key] {
+                    top = top.applyingFilter("CIColorCube", parameters: [
+                        "inputCubeDimension": c.size, "inputCubeData": c.data])
+                }
+            }
+            let k = rect.width * CGFloat(l.scale) / top.extent.width
+            let place = CGAffineTransform(translationX: -top.extent.midX, y: -top.extent.midY)
+                .concatenating(CGAffineTransform(scaleX: k, y: k))
+                .concatenating(CGAffineTransform(rotationAngle: -CGFloat(l.rotation) * .pi / 180))
+                .concatenating(CGAffineTransform(translationX: rect.width * CGFloat(l.x),
+                                                 y: rect.height * CGFloat(1 - l.y)))
+            top = top.transformed(by: place)
+            if l.opacity < 1 {
+                top = top.applyingFilter("CIColorMatrix", parameters: [
+                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: CGFloat(l.opacity))])
+            }
+            out = top.composited(over: out).cropped(to: rect)
+        }
+        return out
+    }
+}
+
+extension Editor {
+    var selectedLayer: Int? { layers.firstIndex { $0.id == selected } }
+
+    func addLayer(_ item: Picked) {
+        var size = CGSize.zero
+        var duration = 60.0
+        if item.isVideo {
+            let asset = AVURLAsset(url: item.url)
+            if asset.tracks(withMediaType: .video).isEmpty { say("Video tidak bisa dibuka"); return }
+            duration = asset.duration.seconds
+            size = sdrComposition(asset).renderSize
+        } else {
+            guard let img = loadImage(item.url) else { say("Foto tidak bisa dibuka"); return }
+            size = img.extent.size
+        }
+        let at = min(playhead, max(0, total - 0.5))
+        let layer = PixLayer(url: item.url, isVideo: item.isVideo, duration: duration, size: size,
+                             at: at, length: min(duration, item.isVideo ? duration : 3))
+        layers.append(layer)
+        selected = layer.id
+    }
+
+    func trimLayer(_ original: PixLayer, seconds d: Double, left: Bool) {
+        guard let i = layers.firstIndex(where: { $0.id == original.id }) else { return }
+        var l = original
+        if left {
+            var lowest = -original.at
+            if l.isVideo { lowest = max(lowest, -original.start) }
+            let dd = min(max(d, lowest), original.length - 0.2)
+            l.at += dd
+            l.length -= dd
+            if l.isVideo { l.start += dd }
+        } else {
+            let highest = l.isVideo ? l.duration - l.start : 60
+            l.length = max(0.2, min(highest, original.length + d))
+        }
+        layers[i] = l
+        pause()
+    }
+
+    // warna pojok kiri atas layer dianggap warna latar
+    func pickKeyFromCorner(_ i: Int) {
+        guard layers.indices.contains(i) else { return }
+        let l = layers[i]
+        var img: CIImage?
+        if l.isVideo {
+            let gen = AVAssetImageGenerator(asset: AVURLAsset(url: l.url))
+            gen.appliesPreferredTrackTransform = true
+            let time = CMTime(seconds: l.start, preferredTimescale: 600)
+            img = (try? gen.copyCGImage(at: time, actualTime: nil)).map { CIImage(cgImage: $0) }
+        } else {
+            img = loadImage(l.url)
+        }
+        guard let source = img else { return }
+        let e = source.extent
+        var px = [UInt8](repeating: 0, count: 4)
+        gpu.render(source, toBitmap: &px, rowBytes: 4,
+                   bounds: CGRect(x: e.minX + e.width * 0.03, y: e.maxY - e.height * 0.03, width: 1, height: 1),
+                   format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        layers[i].keyR = Double(px[0]) / 255
+        layers[i].keyG = Double(px[1]) / 255
+        layers[i].keyB = Double(px[2]) / 255
+        layers[i].chroma = true
+    }
+}
+
+struct LayerPanel: View {
+    @ObservedObject var ed: Editor
+    let add: () -> Void
+
+    var current: Binding<PixLayer>? {
+        guard let i = ed.selectedLayer else { return nil }
+        let original = ed.layers[i]
+        return Binding(
+            get: { ed.layers.first { $0.id == original.id } ?? original },
+            set: { v in if let j = ed.layers.firstIndex(where: { $0.id == original.id }) { ed.layers[j] = v } })
+    }
+
+    var body: some View {
+        Button("+ Layer foto / video", action: add).disabled(ed.clips.isEmpty)
+        if let l = current {
+            settings(l)
+        } else {
+            Text("Ketuk layer di garis waktu untuk mengaturnya").foregroundColor(.gray)
+        }
+    }
+
+    @ViewBuilder func settings(_ l: Binding<PixLayer>) -> some View {
+        Text("Geser di preview untuk memindahkan, cubit untuk membesarkan").foregroundColor(.gray)
+        ParamSlider(title: "Ukuran", value: l.scale, range: 0.05...3)
+        ParamSlider(title: "Putar", value: l.rotation, range: -180...180)
+        ParamSlider(title: "Opasitas", value: l.opacity, range: 0...1)
+        Toggle("Chroma key (hapus green screen)", isOn: l.chroma)
+        if l.wrappedValue.chroma {
+            HStack {
+                Button("Hijau") { l.wrappedValue.keyR = 0; l.wrappedValue.keyG = 1; l.wrappedValue.keyB = 0 }
+                Button("Biru") { l.wrappedValue.keyR = 0; l.wrappedValue.keyG = 0; l.wrappedValue.keyB = 1 }
+                Spacer()
+                Button("Ambil warna pojok") { if let i = ed.selectedLayer { ed.pickKeyFromCorner(i) } }
+            }
+            ParamSlider(title: "Toleransi", value: l.tolerance, range: 0...1)
+        }
+        HStack(spacing: 24) {
+            Button("Potong di garis") { ed.split() }
+            Button("Hapus") { ed.delete() }
+        }
+    }
+}
+
+// MARK: - Tiru warna dari foto referensi
+
+struct Band: Codable, Equatable { var a = 0.0, b = 0.0, sa = 0.02, sb = 0.02 }
+
+struct ColorStats: Codable, Equatable {
+    var quantiles: [Double]
+    var bands: [Band]      // shadow, midtone, highlight
+}
+
+struct Grade: Codable, Equatable {
+    var profile = 0
+    var strength = 90.0
+    var separate = true
+    var protect = true
+    var tone = 100.0, color = 100.0, saturation = 100.0, skin = 0.0
+    var source: ColorStats
+    var reference: ColorStats
+    var sourceSubject: ColorStats? = nil
+    var referenceSubject: ColorStats? = nil
+}
+
+let profileNames = ["Standar (HP)", "Apple Log", "Sony S-Log3", "Panasonic V-Log"]
+
+func logToLinear(_ v: Float, _ profile: Int) -> Float {
+    if profile == 1 {
+        let r0: Float = -0.05641088, rt: Float = 0.01, c: Float = 47.28711236
+        let beta: Float = 0.00964052, gamma: Float = 0.08550479, delta: Float = 0.69336945
+        let pt = c * (rt - r0) * (rt - r0)
+        if v >= pt { return powf(2, (v - delta) / gamma) - beta }
+        return (max(v, 0) / c).squareRoot() + r0
+    }
+    if profile == 2 {
+        let cut: Float = 171.2102946929
+        if v * 1023 >= cut { return powf(10, (v * 1023 - 420) / 261.5) * 0.19 - 0.01 }
+        return (v * 1023 - 95) * 0.01125 / (cut - 95)
+    }
+    if v < 0.181 { return (v - 0.125) / 5.6 }
+    return powf(10, (v - 0.598206) / 0.241514) - 0.00873
+}
+
+// ubah gambar log menjadi tampilan biasa (kurva saja, gamut tidak dikonversi)
+func cameraTransform(_ v: Float, _ profile: Int) -> Float {
+    if profile == 0 { return v }
+    let l = max(0, logToLinear(v, profile))
+    let t = min(1, l * (1 + l / 36) / (1 + l))
+    return powf(t, 1 / 2.2)
+}
+
+func srgbLinear(_ v: Float) -> Float { v <= 0.04045 ? v / 12.92 : powf((v + 0.055) / 1.055, 2.4) }
+func linearSrgb(_ v: Float) -> Float {
+    let x = max(v, 0)
+    return x <= 0.0031308 ? x * 12.92 : 1.055 * powf(x, 1 / 2.4) - 0.055
+}
+
+func oklab(_ r: Float, _ g: Float, _ b: Float) -> (Float, Float, Float) {
+    let lr = srgbLinear(r), lg = srgbLinear(g), lb = srgbLinear(b)
+    let l = cbrtf(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb)
+    let m = cbrtf(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb)
+    let s = cbrtf(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb)
+    let light: Float = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+    let green: Float = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+    let blue: Float = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    return (light, green, blue)
+}
+
+func fromOklab(_ light: Float, _ a: Float, _ b: Float) -> (Float, Float, Float) {
+    let l0: Float = light + 0.3963377774 * a + 0.2158037573 * b
+    let m0: Float = light - 0.1055613458 * a - 0.0638541728 * b
+    let s0: Float = light - 0.0894841775 * a - 1.2914855480 * b
+    let l = l0 * l0 * l0, m = m0 * m0 * m0, s = s0 * s0 * s0
+    let r: Float = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+    let g: Float = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+    let blue: Float = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    return (linearSrgb(r), linearSrgb(g), linearSrgb(blue))
+}
+
+// seberapa mirip warna kulit, 0...1
+func skinWeight(_ r: Float, _ g: Float, _ b: Float) -> Float {
+    let y = 0.299 * r + 0.587 * g + 0.114 * b
+    let cb = 128 + 255 * (-0.1687 * r - 0.3313 * g + 0.5 * b)
+    let cr = 128 + 255 * (0.5 * r - 0.4187 * g - 0.0813 * b)
+    let x = (cb - 105) / 22, z = (cr - 152) / 18
+    let d = x * x + z * z
+    return y < 0.15 ? 0 : min(max(1.6 - d, 0), 1)
+}
+
+func bandWeights(_ l: Float) -> [Float] {
+    let low = min(max((0.6 - l) / 0.25, 0), 1)
+    let high = min(max((l - 0.6) / 0.25, 0), 1)
+    return [low, 1 - low - high, high]
+}
+
+func colorStats(_ pixels: [(Float, Float, Float)]) -> ColorStats? {
+    if pixels.count < 200 { return nil }
+    let lab = pixels.map { oklab($0.0, $0.1, $0.2) }
+    let light = lab.map { $0.0 }.sorted()
+    let quantiles = (0...32).map { (i: Int) -> Double in Double(light[(light.count - 1) * i / 32]) }
+    var bands: [Band] = []
+    for k in 0..<3 {
+        var n: Float = 0, sa: Float = 0, sb: Float = 0, qa: Float = 0, qb: Float = 0
+        for p in lab {
+            let w = bandWeights(p.0)[k]
+            n += w
+            sa += w * p.1
+            sb += w * p.2
+            qa += w * p.1 * p.1
+            qb += w * p.2 * p.2
+        }
+        if n < 20 {
+            bands.append(Band())
+        } else {
+            let ma = sa / n, mb = sb / n
+            bands.append(Band(a: Double(ma), b: Double(mb),
+                              sa: Double(max(qa / n - ma * ma, 0).squareRoot()),
+                              sb: Double(max(qb / n - mb * mb, 0).squareRoot())))
+        }
+    }
+    return ColorStats(quantiles: quantiles, bands: bands)
+}
+
+// piksel kecil dari gambar, dipisah orang dan latar kalau ada mask
+func samplePixels(_ img: CIImage, mask: CIImage?, profile: Int) -> (all: [(Float, Float, Float)], subject: [(Float, Float, Float)], back: [(Float, Float, Float)]) {
+    let w = 160
+    let h = max(2, Int(160 * img.extent.height / img.extent.width))
+    let box = CGRect(x: 0, y: 0, width: w, height: h)
+    let space = CGColorSpace(name: CGColorSpace.sRGB)
+    var px = [UInt8](repeating: 0, count: w * h * 4)
+    let small = normalize(img).transformed(by: CGAffineTransform(
+        scaleX: CGFloat(w) / img.extent.width, y: CGFloat(h) / img.extent.height))
+    gpu.render(small, toBitmap: &px, rowBytes: w * 4, bounds: box, format: .RGBA8, colorSpace: space)
+    var m = [UInt8](repeating: 0, count: w * h * 4)
+    if let mk = mask {
+        gpu.render(stretch(mk, to: box), toBitmap: &m, rowBytes: w * 4, bounds: box, format: .RGBA8, colorSpace: space)
+    }
+    var all: [(Float, Float, Float)] = []
+    var subject: [(Float, Float, Float)] = []
+    var back: [(Float, Float, Float)] = []
+    for i in 0..<(w * h) {
+        let r = cameraTransform(Float(px[i * 4]) / 255, profile)
+        let g = cameraTransform(Float(px[i * 4 + 1]) / 255, profile)
+        let b = cameraTransform(Float(px[i * 4 + 2]) / 255, profile)
+        all.append((r, g, b))
+        if m[i * 4] > 127 { subject.append((r, g, b)) } else { back.append((r, g, b)) }
+    }
+    return (all, subject, back)
+}
+
+// kurva terang: samakan sebaran terang sumber dengan referensi
+func toneTable(_ source: [Double], _ reference: [Double]) -> [Float] {
+    var table = (0...32).map { (i: Int) -> Float in
+        let x = Double(i) / 32
+        if x <= source[0] { return Float(reference[0] * x / max(source[0], 0.001)) }
+        if x >= source[32] {
+            let u = (x - source[32]) / max(1 - source[32], 0.001)
+            return Float(reference[32] + (1 - reference[32]) * u)
+        }
+        var k = 0
+        while k < 31 && source[k + 1] < x { k += 1 }
+        let u = (x - source[k]) / max(source[k + 1] - source[k], 0.0001)
+        return Float(reference[k] + (reference[k + 1] - reference[k]) * min(max(u, 0), 1))
+    }
+    for _ in 0..<3 {
+        let old = table
+        for i in 1..<32 { table[i] = (old[i - 1] + 2 * old[i] + old[i + 1]) / 4 }
+    }
+    for i in 1...32 { table[i] = min(max(table[i], table[i - 1]), table[i - 1] + 3.0 / 32) }
+    return table
+}
+
+func gradeCube(_ g: Grade, subject: Bool) -> Cube {
+    let src = (subject ? g.sourceSubject : nil) ?? g.source
+    let ref = (subject ? g.referenceSubject : nil) ?? g.reference
+    let table = toneTable(src.quantiles, ref.quantiles)
+    let amount = Float(g.strength / 100)
+    let tone = amount * Float(g.tone / 100)
+    let color = amount * Float(g.color / 100)
+    let sat = Float(g.saturation / 100)
+    let shift = Float(g.skin / 100)
+    let protect = g.protect
+    let profile = g.profile
+
+    return cube32 { r0, g0, b0 in
+        let r = cameraTransform(r0, profile), gg = cameraTransform(g0, profile), b = cameraTransform(b0, profile)
+        let lab = oklab(r, gg, b)
+        let pos = min(max(lab.0, 0), 1) * 32
+        let i = min(Int(pos), 31)
+        let mapped = table[i] + (table[i + 1] - table[i]) * (pos - Float(i))
+        let light = lab.0 + (mapped - lab.0) * tone
+        let weights = bandWeights(lab.0)
+        var na: Float = 0, nb: Float = 0
+        for k in 0..<3 {
+            let s = src.bands[k], t = ref.bands[k]
+            let ra = min(max(Float(t.sa / max(s.sa, 0.008)), 0.5), 1.8)
+            let rb = min(max(Float(t.sb / max(s.sb, 0.008)), 0.5), 1.8)
+            na += weights[k] * (Float(t.a) + (lab.1 - Float(s.a)) * ra)
+            nb += weights[k] * (Float(t.b) + (lab.2 - Float(s.b)) * rb)
+        }
+        var a = lab.1 + (na - lab.1) * color
+        var bb = lab.2 + (nb - lab.2) * color
+        a *= sat
+        bb *= sat
+        let skin = skinWeight(r, gg, b)
+        if protect {
+            let keep = skin * 0.6
+            a += (lab.1 - a) * keep
+            bb += (lab.2 - bb) * keep
+        }
+        a += skin * shift * 0.03
+        bb += skin * shift * 0.02
+        return fromOklab(light, a, bb)
+    }
+}
+
+extension Editor {
+    func makeGrade(_ url: URL, profile: Int, strength: Double, separate: Bool, protect: Bool) {
+        pause()
+        guard progress == nil, let i = currentClip, let raw = frame else { say("Tambah foto atau video dulu"); return }
+        let source = applyGeometry(raw, clips[i].geometry)
+        progress = 0
+        stage = "Membaca referensi"
+        DispatchQueue.global(qos: .userInitiated).async {
+            func step(_ p: Double, _ text: String) {
+                DispatchQueue.main.async { self.progress = p; self.stage = text }
+            }
+            func fail(_ text: String) {
+                DispatchQueue.main.async { self.progress = nil; self.stage = ""; self.say(text) }
+            }
+            guard let reference = loadImage(url) else { fail("Foto referensi tidak bisa dibuka"); return }
+            let seg = Segmenter()
+            var sourceMask: CIImage?
+            var referenceMask: CIImage?
+            if separate {
+                step(0.2, "Memisahkan orang dan latar")
+                sourceMask = seg.masks(source, key: "sumber", person: true, sky: nil, accurate: true)["orang"]
+                referenceMask = seg.masks(reference, key: "referensi", person: true, sky: nil, accurate: true)["orang"]
+            }
+            step(0.5, "Menganalisis warna")
+            let s = samplePixels(source, mask: sourceMask, profile: profile)
+            let r = samplePixels(reference, mask: referenceMask, profile: 0)
+            // pisah hanya kalau orangnya cukup jelas di kedua gambar
+            let total = s.all.count / 20
+            let split = separate && s.subject.count > total && r.subject.count > r.all.count / 20
+            guard let sourceStats = colorStats(split ? s.back : s.all) ?? colorStats(s.all),
+                  let referenceStats = colorStats(split ? r.back : r.all) ?? colorStats(r.all) else {
+                fail("Gambar terlalu kecil untuk dianalisis"); return
+            }
+            step(0.8, "Menyusun grade")
+            var grade = Grade(profile: profile, strength: strength, separate: split, protect: protect,
+                              source: sourceStats, reference: referenceStats)
+            if split {
+                grade.sourceSubject = colorStats(s.subject)
+                grade.referenceSubject = colorStats(r.subject)
+            }
+            DispatchQueue.main.async {
+                self.progress = nil
+                self.stage = ""
+                self.fx.grade = grade
+                self.say(separate && !split ? "Jadi. Orang tidak terdeteksi, dipakai satu grade" : "Grade jadi")
+            }
+        }
+    }
+}
+
+struct GradePanel: View {
+    @ObservedObject var ed: Editor
+    @State private var picking = false
+    @State private var reference: URL?
+    @State private var thumb: UIImage?
+    @State private var profile = 0
+    @State private var strength = 90.0
+    @State private var separate = true
+    @State private var protect = true
+
+    var body: some View {
+        HStack {
+            Button("1. Pilih foto referensi") { picking = true }
+            Spacer()
+            if let t = thumb { Image(uiImage: t).resizable().scaledToFill().frame(width: 44, height: 44).clipped().cornerRadius(6) }
+        }
+        .sheet(isPresented: $picking) {
+            MediaPicker(imagesOnly: true, limit: 1) { items in
+                if let item = items.first, !item.isVideo {
+                    reference = item.url
+                    thumb = thumbnail(item.url, isVideo: false)
+                }
+            }
+        }
+        HStack {
+            Text("2. Profil kamera")
+            Spacer()
+            Picker("Profil", selection: $profile) {
+                ForEach(profileNames.indices, id: \.self) { Text(profileNames[$0]).tag($0) }
+            }.pickerStyle(.menu)
+        }
+        ParamSlider(title: "3. Kemiripan", value: $strength, range: 0...100)
+        Toggle("Pisahkan orang dan latar", isOn: $separate)
+        Toggle("Lindungi warna kulit", isOn: $protect)
+        Button {
+            if let url = reference {
+                ed.makeGrade(url, profile: profile, strength: strength, separate: separate, protect: protect)
+            } else {
+                ed.say("Pilih foto referensi dulu")
+            }
+        } label: {
+            Text("4. Buat grade").bold().frame(maxWidth: .infinity).padding(8)
+                .background(Color.cyan).foregroundColor(.black).cornerRadius(8)
+        }
+        if ed.fx.grade != nil { result }
+    }
+
+    var grade: Binding<Grade>? {
+        guard let original = ed.fx.grade else { return nil }
+        return Binding(get: { ed.fx.grade ?? original }, set: { ed.fx.grade = $0 })
+    }
+
+    @ViewBuilder var result: some View {
+        if let g = grade {
+            Divider()
+            Text("Alur grade (atas ke bawah)").bold()
+            Text("01 Transform kamera: \(profileNames[g.wrappedValue.profile])").foregroundColor(.gray)
+            ParamSlider(title: "02 Tone", value: g.tone, range: 0...150)
+            ParamSlider(title: "03 Warna", value: g.color, range: 0...150)
+            ParamSlider(title: "04 Saturasi", value: g.saturation, range: 0...200)
+            ParamSlider(title: "05 Kulit", value: g.skin, range: -100...100)
+            ParamSlider(title: "06 Halation", value: $ed.fx.halation, range: 0...100)
+            ParamSlider(title: "07 Bloom", value: $ed.fx.bloom, range: 0...100)
+            ParamSlider(title: "08 Grain", value: $ed.fx.grain, range: 0...100)
+            ParamSlider(title: "Vignette", value: $ed.fx.vignette, range: 0...100)
+            ParamSlider(title: "Kemiripan", value: g.strength, range: 0...100)
+            Button("Hapus grade (kembali asli)") { ed.fx.grade = nil }
+            Divider()
+            Text("09 Sesuaikan lagi").bold()
+            AdjustPanel(adjust: $ed.fx.adjust)
+        }
+    }
+}
+
+// MARK: - Lampu (relighting)
+
+struct Lamp: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var x = 0.2, y = 0.45
+    var power = 80.0
+    var distance = 20.0   // 0 = di belakang orang, 100 = di depan
+    var radius = 45.0
+    var red = 0.25, green = 0.5, blue = 1.0
+}
+
+func applyLamps(_ img: CIImage, _ lamps: [Lamp], ambient: Double, person: CIImage?) -> CIImage {
+    if lamps.isEmpty && ambient == 100 { return img }
+    let rect = img.extent
+    let w = rect.width
+    let amb = CGFloat(ambient / 100)
+    var out = colorMatrix(img, scale: (amb, amb, amb))
+    let subject = person.map { stretch($0, to: rect) }
+    let soft = subject.map { $0.clampedToExtent().applyingGaussianBlur(sigma: Double(w) / 60).cropped(to: rect) }
+    let background = subject.map { $0.applyingFilter("CIColorInvert").cropped(to: rect) }
+
+    func times(_ a: CIImage, _ b: CIImage) -> CIImage {
+        a.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: b]).cropped(to: rect)
+    }
+    func plus(_ a: CIImage, _ b: CIImage) -> CIImage {
+        a.applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: b]).cropped(to: rect)
+    }
+
+    for l in lamps {
+        let c = CGPoint(x: w * CGFloat(l.x), y: rect.height * CGFloat(1 - l.y))
+        let reach = w * CGFloat(0.15 + l.radius / 100 * 1.4)
+        let fall = radial(c, reach * 0.05, reach, .white, .black, rect)
+        var shape = fall
+        if let s = subject, let blurred = soft, let back = background {
+            // tepi orang yang menghadap lampu ikut terang
+            var dx = c.x - w / 2, dy = c.y - rect.height / 2
+            let length = max(hypot(dx, dy), 1)
+            dx = dx / length * w * 0.05
+            dy = dy / length * w * 0.05
+            let shiftedMask = blurred.clampedToExtent()
+                .transformed(by: CGAffineTransform(translationX: -dx, y: -dy)).cropped(to: rect)
+            let rim = times(s, shiftedMask.applyingFilter("CIColorInvert").cropped(to: rect))
+            let front = CGFloat(l.distance / 100)
+            let face = plus(colorMatrix(s, scale: (front, front, front)), colorMatrix(rim, scale: (0.8, 0.8, 0.8)))
+                .applyingFilter("CIColorClamp").cropped(to: rect)
+            let around = colorMatrix(back, scale: (1 - front * 0.5, 1 - front * 0.5, 1 - front * 0.5))
+            shape = times(fall, plus(face, around).applyingFilter("CIColorClamp").cropped(to: rect))
+        }
+        let k = CGFloat(l.power / 100)
+        let light = colorMatrix(shape, scale: (CGFloat(l.red) * k, CGFloat(l.green) * k, CGFloat(l.blue) * k))
+        // cahaya menerangi warna asli, ditambah sedikit pendar
+        out = plus(times(img, colorMatrix(light, scale: (1.6, 1.6, 1.6))), out)
+        out = screen(colorMatrix(light, scale: (0.22, 0.22, 0.22)), over: out)
+    }
+    return out.applyingFilter("CIColorClamp").cropped(to: rect)
+}
+
+let lampColors: [(Double, Double, Double)] = [
+    (1, 1, 1), (1, 0.78, 0.5), (1, 0.45, 0.2), (1, 0.2, 0.25), (1, 0.3, 0.75),
+    (0.6, 0.3, 1), (0.25, 0.5, 1), (0.2, 0.9, 1), (0.3, 1, 0.5)
+]
+
+let lampPresets: [(String, Double, [Lamp])] = [
+    ("Studio biru", 75, [Lamp(x: 0.15, y: 0.45, power: 90, distance: 20)]),
+    ("Sunset", 70, [Lamp(x: 0.9, y: 0.35, power: 85, distance: 30, radius: 60, red: 1, green: 0.5, blue: 0.2)]),
+    ("Neon", 45, [Lamp(x: 0.1, y: 0.4, power: 90, distance: 15, red: 1, green: 0.2, blue: 0.7),
+                  Lamp(x: 0.9, y: 0.55, power: 90, distance: 15, red: 0.2, green: 0.8, blue: 1)]),
+    ("Wajah hangat", 85, [Lamp(x: 0.3, y: 0.3, power: 55, distance: 80, radius: 35, red: 1, green: 0.78, blue: 0.55)])
+]
+
+struct LampPanel: View {
+    @ObservedObject var ed: Editor
+
+    var lamps: [Lamp] { ed.fx.lamps ?? [] }
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack {
+                Chip(title: "+ Lampu", on: false) { ed.addLamp() }
+                ForEach(lampPresets.indices, id: \.self) { i in
+                    Chip(title: lampPresets[i].0, on: false) {
+                        var f = ed.fx
+                        f.ambient = lampPresets[i].1
+                        f.lamps = lampPresets[i].2
+                        ed.fx = f
+                        ed.selLamp = lampPresets[i].2.first?.id
+                    }
+                }
+            }
+        }
+        ParamSlider(title: "Ambient", value: Binding(get: { ed.fx.ambient ?? 100 }, set: { ed.fx.ambient = $0 }),
+                    range: 0...130)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack {
+                ForEach(Array(lamps.enumerated()), id: \.element.id) { item in
+                    Chip(title: "Lampu \(item.offset + 1)", on: ed.selLamp == item.element.id) { ed.selLamp = item.element.id }
+                }
+            }
+        }
+        if let first = lamps.first(where: { $0.id == ed.selLamp }) {
+            settings(binding(first))
+        } else {
+            Text("Tambah lampu, lalu geser titiknya di preview").foregroundColor(.gray)
+        }
+    }
+
+    func binding(_ original: Lamp) -> Binding<Lamp> {
+        Binding(
+            get: { lamps.first { $0.id == original.id } ?? original },
+            set: { v in
+                if let i = ed.fx.lamps?.firstIndex(where: { $0.id == original.id }) { ed.fx.lamps?[i] = v }
+            })
+    }
+
+    @ViewBuilder func settings(_ l: Binding<Lamp>) -> some View {
+        ParamSlider(title: "Power", value: l.power, range: 0...100)
+        ParamSlider(title: "Distance", value: l.distance, range: 0...100)
+        ParamSlider(title: "Radius", value: l.radius, range: 0...100)
+        HStack(spacing: 10) {
+            ForEach(lampColors.indices, id: \.self) { i in
+                let c = lampColors[i]
+                Circle().fill(Color(red: c.0, green: c.1, blue: c.2)).frame(width: 24, height: 24)
+                    .onTapGesture {
+                        var v = l.wrappedValue
+                        v.red = c.0
+                        v.green = c.1
+                        v.blue = c.2
+                        l.wrappedValue = v
+                    }
+            }
+        }
+        Button("Hapus lampu") {
+            ed.fx.lamps?.removeAll { $0.id == ed.selLamp }
+            ed.selLamp = ed.fx.lamps?.last?.id
+        }
+    }
+}
+
+extension Editor {
+    func addLamp() {
+        var list = fx.lamps ?? []
+        let lamp = Lamp(x: list.count % 2 == 0 ? 0.18 : 0.82)
+        list.append(lamp)
+        fx.lamps = list
+        selLamp = lamp.id
+    }
+}
+
+// MARK: - Daftar proyek
+
+let projectFolder = docs.appendingPathComponent("projects")
+
+func projectURL(_ id: String) -> URL { projectFolder.appendingPathComponent(id + ".json") }
+
+struct ProjectInfo: Identifiable {
+    var id: String
+    var thumb: UIImage?
+    var date: Date
+    var count: Int
+}
+
+func listProjects() -> [ProjectInfo] {
+    let fm = FileManager.default
+    try? fm.createDirectory(at: projectFolder, withIntermediateDirectories: true)
+    // proyek dari versi lama dipindahkan
+    let old = docs.appendingPathComponent("project.json")
+    if fm.fileExists(atPath: old.path) { try? fm.moveItem(at: old, to: projectURL(UUID().uuidString)) }
+    let files = (try? fm.contentsOfDirectory(atPath: projectFolder.path)) ?? []
+    var out: [ProjectInfo] = []
+    for f in files where f.hasSuffix(".json") {
+        let url = projectFolder.appendingPathComponent(f)
+        guard let data = try? Data(contentsOf: url),
+              let p = try? JSONDecoder().decode(Project.self, from: data), let first = p.clips.first else { continue }
+        let date = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        out.append(ProjectInfo(id: String(f.dropLast(5)), thumb: thumbnail(rebase(first.url), isVideo: first.isVideo),
+                               date: date ?? Date.distantPast, count: p.clips.count))
+    }
+    return out.sorted { $0.date > $1.date }
+}
+
+// hapus file media yang tidak dipakai editan mana pun
+func cleanMedia() {
+    let fm = FileManager.default
+    var used = Set<String>()
+    for f in (try? fm.contentsOfDirectory(atPath: projectFolder.path)) ?? [] {
+        guard let data = try? Data(contentsOf: projectFolder.appendingPathComponent(f)),
+              let p = try? JSONDecoder().decode(Project.self, from: data) else { return }
+        for c in p.clips {
+            used.insert(c.url.lastPathComponent)
+            if let m = c.motion { used.insert(m.lastPathComponent) }
+        }
+        for m in p.music { used.insert(m.url.lastPathComponent) }
+        for l in p.layers ?? [] { used.insert(l.url.lastPathComponent) }
+    }
+    for f in (try? fm.contentsOfDirectory(atPath: mediaFolder.path)) ?? [] where !used.contains(f) {
+        try? fm.removeItem(at: mediaFolder.appendingPathComponent(f))
+    }
+}
+
+// MARK: - Beranda ala Lightroom
+
+final class Gallery: ObservableObject {
+    @Published var assets: [PHAsset] = []
+    @Published var denied = false
+
+    func load() {
+        PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
+            DispatchQueue.main.async {
+                if status != .authorized && status != .limited { self.denied = true; return }
+                self.denied = false
+                let options = PHFetchOptions()
+                options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+                let result = PHAsset.fetchAssets(with: options)
+                var list: [PHAsset] = []
+                result.enumerateObjects { a, _, _ in
+                    if a.mediaType == .image || a.mediaType == .video { list.append(a) }
+                }
+                self.assets = list
+            }
+        }
+    }
+}
+
+struct AssetCell: View {
+    let asset: PHAsset
+    let order: Int?
+    @State private var image: UIImage?
+
+    var body: some View {
+        Color.white.opacity(0.08)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                if let i = image { Image(uiImage: i).resizable().scaledToFill() }
+            }
+            .clipped()
+            .contentShape(Rectangle())
+            .overlay(alignment: .bottomTrailing) {
+                if asset.mediaType == .video {
+                    Text(String(format: "%d:%02d", Int(asset.duration) / 60, Int(asset.duration) % 60))
+                        .font(.system(size: 10)).padding(3).background(Color.black.opacity(0.6))
+                } else if asset.mediaSubtypes.contains(.photoLive) {
+                    Image(systemName: "livephoto").font(.system(size: 12)).padding(4)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if let n = order {
+                    Text("\(n)").font(.caption.bold()).foregroundColor(.black)
+                        .frame(width: 22, height: 22).background(Circle().fill(Color.cyan)).padding(4)
+                }
+            }
+            .onAppear {
+                if image != nil { return }
+                let options = PHImageRequestOptions()
+                options.isNetworkAccessAllowed = true
+                PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 300, height: 300),
+                                                      contentMode: .aspectFill, options: options) { img, _ in
+                    if let i = img { image = i }
+                }
+            }
+    }
+}
+
+// salin file asli dari galeri (RAW dan video gerak Foto Live ikut)
+func loadAsset(_ asset: PHAsset, _ done: @escaping (Picked?) -> Void) {
+    let all = PHAssetResource.assetResources(for: asset)
+    func find(_ types: [PHAssetResourceType]) -> PHAssetResource? {
+        for t in types { if let r = all.first(where: { $0.type == t }) { return r } }
+        return nil
+    }
+    let isVideo = asset.mediaType == .video
+    let main = find(isVideo ? [.fullSizeVideo, .video] : [.fullSizePhoto, .photo])
+    let motion = asset.mediaSubtypes.contains(.photoLive) ? find([.fullSizePairedVideo, .pairedVideo]) : nil
+    guard let resource = main else { done(nil); return }
+    let options = PHAssetResourceRequestOptions()
+    options.isNetworkAccessAllowed = true
+    func write(_ r: PHAssetResource, _ finish: @escaping (URL?) -> Void) {
+        let dest = mediaURL((r.originalFilename as NSString).pathExtension)
+        PHAssetResourceManager.default().writeData(for: r, toFile: dest, options: options) { error in
+            finish(error == nil ? dest : nil)
+        }
+    }
+    write(resource) { url in
+        guard let u = url else { done(nil); return }
+        var picked = Picked(url: u, isVideo: isVideo, motion: nil, assetID: asset.localIdentifier)
+        guard let m = motion else { done(picked); return }
+        write(m) { video in
+            picked.motion = video
+            done(picked)
+        }
+    }
+}
+
+enum Screen { case home, editor, camera }
+
+struct AppRoot: View {
+    @StateObject private var ed = Editor()
+    @State private var screen = Screen.home
+
+    var body: some View {
+        switch screen {
+        case .home:
+            HomeView(ed: ed, openEditor: { screen = .editor }, openCamera: { screen = .camera })
+        case .editor:
+            RootView(ed: ed) { ed.close(); screen = .home }
+        case .camera:
+            CameraView { screen = .home }
+        }
+    }
+}
+
+struct HomeView: View {
+    @ObservedObject var ed: Editor
+    let openEditor: () -> Void
+    let openCamera: () -> Void
+    @StateObject private var gallery = Gallery()
+    @State private var tab = 0
+    @State private var picked: [String] = []
+    @State private var projects: [ProjectInfo] = []
+    @State private var loading = false
+
+    let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 4)
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(tab == 0 ? "Galeri" : "Editan PIXI").font(.system(size: 24, weight: .bold, design: .rounded))
+                Spacer()
+                if !picked.isEmpty {
+                    Button("Batal") { picked = [] }
+                    Button("Edit (\(picked.count))") { start() }
+                        .font(.subheadline.bold()).foregroundColor(.black)
+                        .padding(.horizontal, 14).padding(.vertical, 7)
+                        .background(Color.cyan).cornerRadius(8)
+                }
+            }.padding()
+            ZStack(alignment: .bottomTrailing) {
+                if tab == 0 { galleryGrid } else { projectGrid }
+                Button(action: openCamera) {
+                    Image(systemName: "camera.fill").font(.title2).foregroundColor(.white)
+                        .frame(width: 60, height: 60).background(Circle().fill(Color.blue))
+                }.padding(18)
+            }
+            HStack {
+                tabButton(0, "photo.on.rectangle", "Galeri")
+                tabButton(1, "slider.horizontal.3", "Editan")
+            }.padding(.vertical, 8)
+        }
+        .overlay {
+            if loading {
+                ZStack {
+                    Color.black.opacity(0.7).ignoresSafeArea()
+                    ProgressView("Membuka media")
+                }
+            }
+        }
+        .onAppear {
+            gallery.load()
+            projects = listProjects()
+        }
+    }
+
+    func tabButton(_ i: Int, _ icon: String, _ title: String) -> some View {
+        Button { tab = i; picked = [] } label: {
+            VStack(spacing: 3) { Image(systemName: icon); Text(title).font(.caption2) }
+                .foregroundColor(tab == i ? .cyan : .gray).frame(maxWidth: .infinity)
+        }
+    }
+
+    var galleryGrid: some View {
+        ScrollView {
+            if gallery.denied {
+                Text("Izinkan akses Foto di Pengaturan iPhone supaya galeri tampil").padding()
+            }
+            LazyVGrid(columns: columns, spacing: 2) {
+                ForEach(gallery.assets, id: \.localIdentifier) { a in
+                    AssetCell(asset: a, order: picked.firstIndex(of: a.localIdentifier).map { $0 + 1 })
+                        .onTapGesture {
+                            if let i = picked.firstIndex(of: a.localIdentifier) { picked.remove(at: i) }
+                            else { picked.append(a.localIdentifier) }
+                        }
+                }
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    var projectGrid: some View {
+        ScrollView {
+            if projects.isEmpty {
+                Text("Belum ada editan. Pilih media di Galeri.").foregroundColor(.gray).padding()
+            }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 2), spacing: 6) {
+                ForEach(projects) { p in
+                    Color.white.opacity(0.08)
+                        .aspectRatio(1, contentMode: .fit)
+                        .overlay { if let t = p.thumb { Image(uiImage: t).resizable().scaledToFill() } }
+                        .clipped()
+                        .cornerRadius(8)
+                        .overlay(alignment: .bottomLeading) {
+                            Text("\(p.count) media").font(.caption2).padding(4).background(Color.black.opacity(0.6))
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture { ed.open(p.id); openEditor() }
+                        .contextMenu {
+                            Button("Hapus editan", role: .destructive) {
+                                try? FileManager.default.removeItem(at: projectURL(p.id))
+                                cleanMedia()
+                                projects = listProjects()
+                            }
+                        }
+                }
+            }.padding(.horizontal, 6)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // muat media terpilih sesuai urutan, lalu buka editor
+    func start() {
+        let chosen = picked.compactMap { id in gallery.assets.first { $0.localIdentifier == id } }
+        picked = []
+        loading = true
+        var results: [Picked] = []
+        func next(_ i: Int) {
+            if i >= chosen.count {
+                DispatchQueue.main.async {
+                    loading = false
+                    if results.isEmpty { return }
+                    ed.startProject()
+                    for item in results { ed.add(item) }
+                    ed.commit()
+                    ed.undoStack = []
+                    openEditor()
+                }
+                return
+            }
+            loadAsset(chosen[i]) { item in
+                DispatchQueue.main.async {
+                    if let p = item { results.append(p) }
+                    next(i + 1)
+                }
+            }
+        }
+        next(0)
+    }
+}
+
+extension Editor {
+    func startProject() {
+        apply(Project())
+        projectID = UUID().uuidString
+        resetSelection()
+    }
+
+    func open(_ id: String) {
+        projectID = id
+        resetSelection()
+        restore(id)
+    }
+
+    func close() {
+        pause()
+        commit()
+        projectID = nil
+        apply(Project())
+        resetSelection()
+    }
+
+    func resetSelection() {
+        selected = nil
+        selRay = nil
+        selMask = nil
+        selText = nil
+        selLamp = nil
+        playhead = 0
+        undoStack = []
+        redoStack = []
+        committed = project
+        pending = nil
+    }
+}
+
+// MARK: - Kamera
+
+enum PhotoFormat: String, CaseIterable { case heic = "HEIC", jpg = "JPG", png = "PNG", raw = "RAW (DNG)" }
+enum VideoColor: String, CaseIterable { case rec709 = "Rec.709", hlg = "HDR (HLG)", flat = "Log buatan" }
+
+// kurva datar mirip log, dipakai untuk foto dan video
+func flatLogCube() -> Cube {
+    cube32 { r, g, b in
+        func curve(_ v: Float) -> Float { 0.09 + 0.78 * log2f(1 + 5 * srgbLinear(v)) / log2f(6) }
+        let a = curve(r), c = curve(g), d = curve(b)
+        let l = 0.2126 * a + 0.7152 * c + 0.0722 * d
+        return (l + (a - l) * 0.8, l + (c - l) * 0.8, l + (d - l) * 0.8)
+    }
+}
+
+final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, AVCaptureFileOutputRecordingDelegate {
+    let session = AVCaptureSession()
+    private let photoOutput = AVCapturePhotoOutput()
+    private let movieOutput = AVCaptureMovieFileOutput()
+    private let queue = DispatchQueue(label: "pixi.camera")
+    private var input: AVCaptureDeviceInput?
+
+    @Published var video = false { didSet { configure() } }
+    @Published var front = false { didSet { configure() } }
+    @Published var photoFormat = PhotoFormat.heic
+    @Published var photoLog = false
+    @Published var color = VideoColor.rec709 { didSet { configure() } }
+    @Published var uhd = false { didSet { configure() } }
+    @Published var fps = 30 { didSet { configure() } }
+    @Published var exposure: Float = 0 { didSet { setExposure() } }
+    @Published var recording = false
+    @Published var message = ""
+
+    func start() {
+        AVCaptureDevice.requestAccess(for: .video) { ok in
+            AVCaptureDevice.requestAccess(for: .audio) { _ in
+                if ok { self.configure() } else { self.say("Izinkan akses kamera di Pengaturan") }
+            }
+        }
+    }
+
+    func stop() {
+        queue.async {
+            if self.movieOutput.isRecording { self.movieOutput.stopRecording() }
+            self.session.stopRunning()
+            try? AVAudioSession.sharedInstance().setCategory(.playback)
+        }
+    }
+
+    func say(_ text: String) {
+        DispatchQueue.main.async {
+            self.message = text
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { if self.message == text { self.message = "" } }
+        }
+    }
+
+    private func configure() {
+        let isVideo = video, isFront = front, color = self.color, uhd = self.uhd, fps = self.fps
+        queue.async {
+            if self.movieOutput.isRecording { return }
+            let s = self.session
+            s.beginConfiguration()
+            s.inputs.forEach { s.removeInput($0) }
+            s.outputs.forEach { s.removeOutput($0) }
+            s.automaticallyConfiguresCaptureDeviceForWideColor = true
+            guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: isFront ? .front : .back),
+                  let input = try? AVCaptureDeviceInput(device: device), s.canAddInput(input) else {
+                s.commitConfiguration()
+                self.say("Kamera tidak bisa dibuka")
+                return
+            }
+            s.addInput(input)
+            self.input = input
+            if isVideo {
+                if let mic = AVCaptureDevice.default(for: .audio), let audio = try? AVCaptureDeviceInput(device: mic),
+                   s.canAddInput(audio) {
+                    s.addInput(audio)
+                }
+                let wanted: AVCaptureSession.Preset = uhd ? .hd4K3840x2160 : .hd1920x1080
+                s.sessionPreset = s.canSetSessionPreset(wanted) ? wanted : .high
+                if s.canAddOutput(self.movieOutput) { s.addOutput(self.movieOutput) }
+                self.setFormat(device, uhd: uhd, fps: fps, hdr: color == .hlg)
+            } else {
+                s.sessionPreset = .photo
+                if s.canAddOutput(self.photoOutput) { s.addOutput(self.photoOutput) }
+                self.photoOutput.maxPhotoQualityPrioritization = .quality
+            }
+            for output in s.outputs {
+                if let c = output.connection(with: .video) {
+                    if c.isVideoOrientationSupported { c.videoOrientation = .portrait }
+                    if c.isVideoMirroringSupported && isFront { c.isVideoMirrored = true }
+                }
+            }
+            s.commitConfiguration()
+            if !s.isRunning { s.startRunning() }
+        }
+    }
+
+    private func setFormat(_ device: AVCaptureDevice, uhd: Bool, fps: Int, hdr: Bool) {
+        let width: Int32 = uhd ? 3840 : 1920
+        let matches = device.formats.filter { f in
+            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            let rate = f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(fps) }
+            let space = !hdr || f.supportedColorSpaces.contains(.HLG_BT2020)
+            return d.width == width && d.height == width * 9 / 16 && rate && space
+        }
+        guard let format = matches.last, (try? device.lockForConfiguration()) != nil else {
+            say("Kombinasi resolusi, fps, dan warna ini tidak tersedia")
+            return
+        }
+        session.automaticallyConfiguresCaptureDeviceForWideColor = false
+        device.activeFormat = format
+        if hdr { device.activeColorSpace = .HLG_BT2020 }
+        else if format.supportedColorSpaces.contains(.sRGB) { device.activeColorSpace = .sRGB }
+        let duration = CMTime(value: 1, timescale: CMTimeScale(fps))
+        device.activeVideoMinFrameDuration = duration
+        device.activeVideoMaxFrameDuration = duration
+        device.unlockForConfiguration()
+    }
+
+    private func setExposure() {
+        let value = exposure
+        queue.async {
+            guard let d = self.input?.device, (try? d.lockForConfiguration()) != nil else { return }
+            d.setExposureTargetBias(min(max(value, d.minExposureTargetBias), d.maxExposureTargetBias), completionHandler: nil)
+            d.unlockForConfiguration()
+        }
+    }
+
+    func focus(_ point: CGPoint) {
+        queue.async {
+            guard let d = self.input?.device, (try? d.lockForConfiguration()) != nil else { return }
+            if d.isFocusPointOfInterestSupported {
+                d.focusPointOfInterest = point
+                d.focusMode = .continuousAutoFocus
+            }
+            if d.isExposurePointOfInterestSupported {
+                d.exposurePointOfInterest = point
+                d.exposureMode = .continuousAutoExposure
+            }
+            d.unlockForConfiguration()
+        }
+    }
+
+    func shutter() {
+        if video { toggleRecording(); return }
+        let format = photoFormat
+        queue.async {
+            guard self.photoOutput.connection(with: .video) != nil else { return }
+            let settings: AVCapturePhotoSettings
+            if format == .raw {
+                let types = self.photoOutput.availableRawPhotoPixelFormatTypes
+                guard let type = types.first(where: { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }) else {
+                    self.say("RAW tidak tersedia di kamera ini (coba kamera belakang)")
+                    return
+                }
+                settings = AVCapturePhotoSettings(rawPixelFormatType: type)
+                settings.photoQualityPrioritization = .speed
+            } else {
+                let heic = format == .heic && self.photoOutput.availablePhotoCodecTypes.contains(.hevc)
+                let codec: AVVideoCodecType = heic ? .hevc : .jpeg
+                settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: codec])
+                settings.photoQualityPrioritization = .quality
+            }
+            self.photoOutput.capturePhoto(with: settings, delegate: self)
+        }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        guard error == nil, var data = photo.fileDataRepresentation() else { say("Gagal mengambil foto"); return }
+        var ext = "dng"
+        if !photo.isRawPhoto {
+            let format = photoFormat
+            ext = format == .heic ? "heic" : "jpg"
+            if (photoLog || format == .png), let img = CIImage(data: data, options: [.applyOrientationProperty: true]) {
+                let out = photoLog ? applyCube(flatLogCube(), img) : img
+                let space = CGColorSpace(name: CGColorSpace.sRGB)!
+                var converted: Data?
+                if format == .png {
+                    converted = gpu.pngRepresentation(of: out, format: .RGBA8, colorSpace: space, options: [:])
+                    ext = "png"
+                } else if format == .heic {
+                    converted = gpu.heifRepresentation(of: out, format: .RGBA8, colorSpace: space, options: [:])
+                } else {
+                    converted = gpu.jpegRepresentation(of: out, colorSpace: space, options: [:])
+                }
+                if let c = converted { data = c }
+            }
+        }
+        let url = tempURL(ext)
+        do {
+            try data.write(to: url)
+            try saveToLibrary(photo: url, video: nil, live: false, assetID: nil)
+            say("Foto \(ext.uppercased()) tersimpan")
+        } catch {
+            say("Gagal menyimpan: \(error.localizedDescription)")
+        }
+    }
+
+    private func toggleRecording() {
+        queue.async {
+            if self.movieOutput.isRecording { self.movieOutput.stopRecording(); return }
+            guard self.movieOutput.connection(with: .video) != nil else { return }
+            self.movieOutput.startRecording(to: tempURL("mov"), recordingDelegate: self)
+            DispatchQueue.main.async { self.recording = true }
+        }
+    }
+
+    func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo url: URL,
+                    from connections: [AVCaptureConnection], error: Error?) {
+        DispatchQueue.main.async {
+            self.recording = false
+            if self.color == .flat { self.flatten(url) } else { self.saveVideo(url) }
+        }
+    }
+
+    private func saveVideo(_ url: URL) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try saveToLibrary(photo: nil, video: url, live: false, assetID: nil)
+                self.say("Video tersimpan")
+            } catch {
+                self.say("Gagal menyimpan: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    // log buatan dipasang setelah selesai merekam
+    private func flatten(_ url: URL) {
+        say("Memproses log, jangan tutup kamera")
+        let asset = AVURLAsset(url: url)
+        let cube = flatLogCube()
+        let composition = AVMutableVideoComposition(asset: asset) { request in
+            request.finish(with: applyCube(cube, request.sourceImage), context: gpu)
+        }
+        guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHEVCHighestQuality) else {
+            saveVideo(url)
+            return
+        }
+        let out = tempURL("mov")
+        export.outputURL = out
+        export.outputFileType = .mov
+        export.videoComposition = composition
+        export.exportAsynchronously {
+            self.saveVideo(export.status == .completed ? out : url)
+        }
+    }
+}
+
+final class CameraPreviewView: UIView {
+    override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+    var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+    var onTap: ((CGPoint) -> Void)?
+
+    @objc func tapped(_ g: UITapGestureRecognizer) {
+        onTap?(previewLayer.captureDevicePointConverted(fromLayerPoint: g.location(in: self)))
+    }
+}
+
+struct CameraPreview: UIViewRepresentable {
+    let camera: Camera
+    func makeUIView(context: Context) -> CameraPreviewView {
+        let v = CameraPreviewView()
+        v.previewLayer.session = camera.session
+        v.previewLayer.videoGravity = .resizeAspect
+        v.onTap = { camera.focus($0) }
+        v.addGestureRecognizer(UITapGestureRecognizer(target: v, action: #selector(CameraPreviewView.tapped(_:))))
+        return v
+    }
+    func updateUIView(_ uiView: CameraPreviewView, context: Context) {}
+}
+
+struct CameraView: View {
+    let back: () -> Void
+    @StateObject private var camera = Camera()
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Button(action: back) { Image(systemName: "chevron.left") }.disabled(camera.recording)
+                Spacer()
+                options.disabled(camera.recording)
+            }.padding(.horizontal).font(.footnote)
+            CameraPreview(camera: camera)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .top) {
+                    if !camera.message.isEmpty {
+                        Text(camera.message).font(.footnote).padding(8).background(.ultraThinMaterial).cornerRadius(8)
+                    }
+                }
+            HStack {
+                Text("EV")
+                Slider(value: $camera.exposure, in: -2...2)
+                Text(String(format: "%+.1f", camera.exposure)).monospacedDigit()
+            }.padding(.horizontal).font(.caption)
+            HStack(spacing: 30) {
+                Chip(title: "Foto", on: !camera.video) { camera.video = false }.disabled(camera.recording)
+                Button { camera.shutter() } label: {
+                    ZStack {
+                        Circle().stroke(Color.white, lineWidth: 4).frame(width: 72, height: 72)
+                        RoundedRectangle(cornerRadius: camera.recording ? 6 : 30)
+                            .fill(camera.video ? Color.red : Color.white)
+                            .frame(width: camera.recording ? 30 : 60, height: camera.recording ? 30 : 60)
+                    }
+                }
+                Chip(title: "Video", on: camera.video) { camera.video = true }.disabled(camera.recording)
+            }
+            Button { camera.front.toggle() } label: { Image(systemName: "arrow.triangle.2.circlepath.camera") }
+                .disabled(camera.recording).padding(.bottom, 8)
+        }
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+            camera.start()
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+            camera.stop()
+        }
+    }
+
+    @ViewBuilder var options: some View {
+        if camera.video {
+            Picker("Warna", selection: $camera.color) {
+                ForEach(VideoColor.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            Button(camera.uhd ? "4K" : "1080p") { camera.uhd.toggle() }
+            Button("\(camera.fps) fps") { camera.fps = camera.fps == 24 ? 30 : (camera.fps == 30 ? 60 : 24) }
+        } else {
+            Picker("Format", selection: $camera.photoFormat) {
+                ForEach(PhotoFormat.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            if camera.photoFormat != .raw {
+                Chip(title: "Log buatan", on: camera.photoLog) { camera.photoLog.toggle() }
             }
         }
     }
